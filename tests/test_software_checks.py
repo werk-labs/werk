@@ -14,7 +14,8 @@ from werk import paths
 CHECKS = os.path.join(PLUGIN, "kits", "software", "checks")
 RUN = "add login"
 URL = "https://github.com/acme/shop/pull/12"
-REVIEW = "Matches spec: yes\n\nRisky: none\n"
+SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+REVIEW = "Matches spec: yes\nCommit: %s\n\nRisky: none\n" % SHA
 FENCE = "```"
 
 
@@ -326,7 +327,7 @@ class VerifyCheckTest(TmpCase):
 
 BRANCH = "feat/login"
 GH_ARGS = ('if [ "$#" -ne 5 ] || [ "$1" != pr ] || [ "$2" != view ] || [ "$3" != "%s" ] \\\n'
-           '   || [ "$4" != --json ] || [ "$5" != state,comments,headRefName ]; then\n'
+           '   || [ "$4" != --json ] || [ "$5" != state,comments,headRefName,headRefOid ]; then\n'
            '  echo "fake gh: unexpected arguments: $*" >&2\n  exit 97\nfi\n' % URL)
 
 
@@ -339,7 +340,7 @@ class ShipCheckTest(TmpCase):
             with open(py, "w", encoding="utf-8") as handle:
                 handle.write(
                     "import sys\n"
-                    "want = ['pr', 'view', %r, '--json', 'state,comments,headRefName']\n"
+                    "want = ['pr', 'view', %r, '--json', 'state,comments,headRefName,headRefOid']\n"
                     "if sys.argv[1:] != want:\n"
                     "    sys.stderr.write('fake gh: unexpected arguments: ' + ' '.join(sys.argv[1:]) + '\\n')\n"
                     "    sys.exit(97)\n"
@@ -369,9 +370,12 @@ class ShipCheckTest(TmpCase):
     def gh_answers(self, data):
         return self._write_gh(stdout_text=json.dumps(data) + "\n")
 
-    def gh_prints(self, state, bodies, head=BRANCH):
-        return self.gh_answers({"state": state, "comments": [{"body": body} for body in bodies],
-                                "headRefName": head})
+    def gh_prints(self, state, bodies, head=BRANCH, sha=SHA):
+        data = {"state": state, "comments": [{"body": body} for body in bodies],
+                "headRefName": head}
+        if sha is not None:
+            data["headRefOid"] = sha
+        return self.gh_answers(data)
 
     def check(self, path, ship="Pull request: %s\n" % URL, layout="root", detached=False):
         """Run the check in a workspace whose repository has one commit on BRANCH."""
@@ -436,9 +440,10 @@ class ShipCheckTest(TmpCase):
         self.assertEqual(self.check(self.gh_prints("OPEN", [REVIEW])),
                          (0, URL + ": OPEN, 1 comments, 1 review comments", "pull request open, review comment found"))
 
-    def test_ship_risky_two_items_passes(self):
-        self.assertEqual(self.check(self.gh_prints("OPEN", ["Risky: 1. a 2. b\n\nRisky: 2 items  \n\n"])),
-                         (0, URL + ": OPEN, 1 comments, 1 review comments", "pull request open, review comment found"))
+    def test_ship_risky_two_items_fails(self):
+        self.assertEqual(self.check(self.gh_prints("OPEN", ["Commit: %s\n\nRisky: 2 items  \n\n" % SHA])),
+                         (1, URL + ": OPEN, 1 comments, 1 review comments",
+                          "the review reports risky items; an owner pass is needed"))
 
     def test_ship_open_without_review_fails(self):
         for body in ("Risky: none, I think", "Matches\n    Risky: none\n"):
@@ -480,6 +485,145 @@ class ShipCheckTest(TmpCase):
                 self.assertEqual(self.check(self.gh_answers(data)),
                                  (4, "ship.md: %s; gh: no answer" % URL,
                                   "gh could not read %s: unexpected answer" % URL))
+
+
+HEAD_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+OLD_SHA = "deadbeef00112233445566778899aabbccddeeff"
+GL_URL = "https://gitlab.com/acme/shop/-/merge_requests/12"
+SHA_REVIEW = "Matches spec: yes\nCommit: %s\n\nRisky: none\n" % HEAD_SHA
+
+
+class ShipW1W2Test(TmpCase):
+    def _repo(self, branch=BRANCH, commit_on_default=True):
+        ws = workspace("nested")
+        root = os.path.dirname(ws)
+        for args in (["init", "-q"], ["config", "user.name", "t"], ["config", "user.email", "t@example.com"],
+                     ["switch", "-q", "-c", "main"], ["commit", "-q", "--allow-empty", "-m", "base"]):
+            subprocess.run(["git"] + args, cwd=root, check=True, capture_output=True)
+        if branch != "main":
+            subprocess.run(["git", "switch", "-q", "-c", branch], cwd=root, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "feature"], cwd=root, check=True,
+                       capture_output=True)
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True,
+                             text=True).stdout.strip()
+        if commit_on_default and branch != "main":
+            subprocess.run(["git", "switch", "-q", "main"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "merge", "-q", "--ff-only", branch], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "switch", "-q", branch], cwd=root, check=True, capture_output=True)
+        return ws, root, sha
+
+    def _fake_cli(self, name, script_body):
+        folder = make_tmp()
+        if os.name == "nt":
+            py = os.path.join(folder, "fake_%s.py" % name)
+            with open(py, "w", encoding="utf-8") as handle:
+                handle.write(script_body)
+            cmd = os.path.join(folder, name + ".cmd")
+            with open(cmd, "w", encoding="utf-8", newline="\r\n") as handle:
+                handle.write('@echo off\n"%s" -I "%s" %%*\n' % (sys.executable, py))
+        else:
+            os.symlink("/bin/sh", os.path.join(folder, "sh"))
+            path = os.path.join(folder, name)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("#!%s -I\n%s" % (sys.executable, script_body))
+            os.chmod(path, 0o755)
+        return folder + os.pathsep + os.environ.get("PATH", "")
+
+    def _fake_gh(self, data):
+        return self._fake_cli("gh", (
+            "import json, sys\n"
+            "print(json.dumps(%r))\n" % data
+        ))
+
+    def _fake_glab(self, mr, notes):
+        return self._fake_cli("glab", (
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:3] == ['api', '--hostname', 'gitlab.com'] and len(args) == 4:\n"
+            "    if args[3].endswith('/merge_requests/12'):\n"
+            "        print(json.dumps(%r)); sys.exit(0)\n"
+            "    if '/merge_requests/12/notes' in args[3]:\n"
+            "        print(json.dumps(%r)); sys.exit(0)\n"
+            "sys.stderr.write('unexpected args: ' + ' '.join(args) + '\\n')\n"
+            "sys.exit(97)\n" % (mr, notes)
+        ))
+
+    def _run_ship(self, ws, ship, path=None):
+        folder = run_folder(ws, "05_ship")
+        put(folder, "ship.md", ship)
+        return run_check("05_ship", ws, folder, path)[:3]
+
+    def test_gitlab_mr_passes_with_matching_review(self):
+        ws, _, _ = self._repo()
+        mr = {"state": "opened", "source_branch": BRANCH, "sha": HEAD_SHA}
+        notes = [{"body": SHA_REVIEW, "system": False}]
+        code, fact, msg = self._run_ship(ws, "Merge request: %s\n" % GL_URL, self._fake_glab(mr, notes))
+        self.assertEqual(code, 0, fact + " / " + msg)
+        self.assertIn(GL_URL, fact)
+
+    def test_gitlab_mr_without_glab_is_person_check(self):
+        ws, _, _ = self._repo()
+        folder = make_tmp()
+        if os.name != "nt":
+            os.symlink("/bin/sh", os.path.join(folder, "sh"))
+        code, _, msg = self._run_ship(ws, "Merge request: %s\n" % GL_URL, folder)
+        self.assertEqual(code, 4, msg)
+        self.assertIn("glab", msg)
+
+    def test_unknown_host_is_person_check(self):
+        ws, _, _ = self._repo()
+        for url in (
+            "https://bitbucket.org/acme/shop/pull-requests/12",
+            "https://git.example.com/acme/shop/pull/12",
+            "https://unknown.example/acme/shop/-/merge_requests/12",
+        ):
+            with self.subTest(url=url):
+                code, _, msg = self._run_ship(ws, "Review: %s\n" % url, make_tmp())
+                self.assertEqual(code, 4, msg)
+
+    def test_plain_commit_on_default_branch_passes(self):
+        ws, _, sha = self._repo(branch="main", commit_on_default=True)
+        ship = "Commit: %s\n\nMatches spec: yes\nCommit %s reviewed.\n\nRisky: none\n" % (sha, sha)
+        code, fact, msg = self._run_ship(ws, ship)
+        self.assertEqual(code, 0, fact + " / " + msg)
+
+    def test_plain_commit_not_on_default_branch_fails(self):
+        ws, _, sha = self._repo(branch=BRANCH, commit_on_default=False)
+        ship = "Commit: %s\n\nMatches spec: yes\nCommit %s reviewed.\n\nRisky: none\n" % (sha, sha)
+        code, fact, msg = self._run_ship(ws, ship)
+        self.assertEqual(code, 1, fact + " / " + msg)
+        self.assertIn("default branch", msg)
+
+    def test_ship_risky_items_fails(self):
+        ws, _, _ = self._repo()
+        for body in ("Commit: %s\n\nRisky: 5 items\n" % HEAD_SHA,
+                     "Commit: %s\n\nRisky: 2 items\n" % HEAD_SHA,
+                     "Commit: %s\n\nRisky: 1 item\n" % HEAD_SHA):
+            with self.subTest(body=body):
+                data = {"state": "OPEN", "comments": [{"body": body}],
+                        "headRefName": BRANCH, "headRefOid": HEAD_SHA}
+                code, _, msg = self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(data))
+                self.assertEqual(code, 1, msg)
+
+    def test_ship_review_without_commit_sha_fails(self):
+        ws, _, _ = self._repo()
+        data = {"state": "OPEN", "comments": [{"body": "Matches spec: yes\n\nRisky: none\n"}],
+                "headRefName": BRANCH, "headRefOid": HEAD_SHA}
+        code, _, msg = self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(data))
+        self.assertEqual(code, 1, msg)
+
+    def test_ship_review_with_wrong_commit_sha_fails(self):
+        ws, _, _ = self._repo()
+        data = {"state": "OPEN", "comments": [{"body": "Commit: %s\n\nRisky: none\n" % OLD_SHA}],
+                "headRefName": BRANCH, "headRefOid": HEAD_SHA}
+        code, _, msg = self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(data))
+        self.assertEqual(code, 1, msg)
+
+    def test_ship_without_head_sha_is_person_check(self):
+        ws, _, _ = self._repo()
+        data = {"state": "OPEN", "comments": [{"body": SHA_REVIEW}], "headRefName": BRANCH}
+        code, _, msg = self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(data))
+        self.assertEqual(code, 4, msg)
 
 
 if __name__ == "__main__":
