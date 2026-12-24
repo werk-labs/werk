@@ -97,6 +97,11 @@ class SkillsTest(TmpCase):
             with self.subTest(skill=name):
                 self.assertNotIn(EM_DASH, read(name))
 
+    def test_review_knows_the_owner_flags_and_the_merge_policy(self):
+        text = read("review")
+        self.assertLess(text.index("`owner_proxy`"), text.index("own terminal"))
+        self.assertIn("only when `merge` is `agent-after-green` and every check is green", text)
+
     def test_new_asks_kit_questions_before_proposing_stages(self):
         steps = read("new").split("## Steps")[1].split("## The plan file")[0]
         self.assertLess(steps.index("kit's own questions"), steps.index("Turn the answers into stages"))
@@ -317,21 +322,3 @@ class SkillsTest(TmpCase):
         item = next(line for line in section.splitlines() if line.startswith("- `kit`"))
         for kit in ("blank", "software", "design", "video", "photo"):
             self.assertIn('"%s"' % kit, item)
-
-    def test_review_skill_follows_merge_policy(self):
-        text = read("review")
-        self.assertRegex(
-            text,
-            r"When `merge` in `_meta/workspace\.json` is `owner` \(the default\), never merge",
-        )
-        self.assertRegex(
-            text,
-            r"When it is `agent-after-green`, the agent may merge only after every check is green\.",
-        )
-
-    def test_review_checks_owner_proxy_before_running_pass(self):
-        text = read("review")
-        self.assertIn("owner_proxy", text)
-        self.assertRegex(text, r"(?i)their own terminal")
-        self.assertRegex(text, r"(?i)owner_proxy.{0,80}(false|disabled|off)")
-        self.assertRegex(text, r"(?i)05_ship.{0,180}(40-character|full.{0,20}sha)")

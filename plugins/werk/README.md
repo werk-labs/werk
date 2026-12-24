@@ -25,7 +25,7 @@ The software kit gives a code repository five fixed stages: `01_spec`, `02_plan`
 
 - It needs git. `gh` is optional.
 - `ws` itself never opens a network connection.
-- The kit's `05_ship` check script runs `gh` for GitHub pull requests or `glab` for GitLab merge requests, so those checks use the network. Plain commits are checked locally with `git`. Without the CLI, or when it cannot read the target or the host is unknown, the stage is a check for a person.
+- The kit's `05_ship` check script runs `gh`, so that one check uses the network. Without `gh`, when `gh` cannot read the pull request, or on any host but GitHub, the stage is a check for a person.
 - A check script exits 0 (pass), 1 (fail), 3 (partial pass) or 4 (a person decides).
 - A small change uses the small lane and leaves no run folder.
 - `_review/` in the workspace holds the review's short-lived files (the diff and the comment) and is ignored by git.

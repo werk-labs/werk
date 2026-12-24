@@ -24,7 +24,7 @@ Every `AGENTS.md` carries the rule as its second hard rule:
 
 > 2. Only `ws check` writes a verdict; never write a `check.md` yourself.
 
-A verdict is the file `check.md` in a run folder. Its first line is `pass` or `fail: <why>`. [ws check](../commands/check.md) runs the check scripts of the stage and writes it. It locks `check.md` read-only and stores its SHA-256 digest in a per-run file under `_meta/verdicts/` (legacy `_meta/verdicts.json` files are still read). A verdict that an agent typed would prove nothing.
+A verdict is the file `check.md` in a run folder. Its first line is `pass` or `fail: <why>`. [ws check](../commands/check.md) runs the check scripts of the stage and writes it. It locks `check.md` read-only and stores its SHA-256 digest in `_meta/verdicts/`, one file per run. A verdict that an agent typed would prove nothing.
 
 ## What you see
 
