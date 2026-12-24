@@ -592,6 +592,66 @@ class ShipW1W2Test(TmpCase):
             "sys.exit(97)\n" % (mr, pages)
         ))
 
+    def _run_ship_mocked(self, ws, ship, cli_name, handler):
+        import contextlib
+        import importlib.util
+        import io
+        import shutil as _shutil
+
+        folder = run_folder(ws, "05_ship")
+        put(folder, "ship.md", ship)
+        script_path = os.path.join(PLUGIN, "kits", "software", "checks", "05_ship.py")
+        spec = importlib.util.spec_from_file_location("ship_check_mocked", script_path)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "dont_write_bytecode", True):
+            spec.loader.exec_module(module)
+        real_run = subprocess.run
+        real_which = _shutil.which
+
+        def fake_which(name, *args, **kwargs):
+            if name == cli_name:
+                return "/fake/" + cli_name
+            return real_which(name, *args, **kwargs)
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd and cmd[0] == "/fake/" + cli_name:
+                rc, stdout, stderr = handler(cmd[1:])
+                return subprocess.CompletedProcess(cmd, rc, stdout, stderr)
+            return real_run(cmd, *args, **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.object(_shutil, "which", side_effect=fake_which), \
+                mock.patch.object(subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(sys, "argv", [script_path, ws, folder]), \
+                contextlib.redirect_stdout(out):
+            code = module.main()
+        lines = [line.strip() for line in out.getvalue().splitlines() if line.strip()]
+        return code, (lines[0] if lines else ""), (lines[-1] if lines else "")
+
+    def _glab_handler(self, mr, notes_pages):
+        import json
+        import re
+
+        if notes_pages and isinstance(notes_pages[0], dict):
+            pages = {1: notes_pages}
+        elif isinstance(notes_pages, list):
+            pages = {i + 1: page for i, page in enumerate(notes_pages)}
+        else:
+            pages = notes_pages
+
+        def handle(args):
+            if args[:3] == ["api", "--hostname", "gitlab.com"] and len(args) == 4:
+                endpoint = args[3]
+                if endpoint.endswith("/merge_requests/12"):
+                    return 0, json.dumps(mr), ""
+                if "/merge_requests/12/notes" in endpoint:
+                    m = re.search(r"[?&]page=([0-9]+)", endpoint)
+                    page = int(m.group(1)) if m else 1
+                    return 0, json.dumps(pages.get(page, [])), ""
+            return 97, "", "unexpected args: " + " ".join(args)
+
+        return handle
+
     def _run_ship(self, ws, ship, path=None):
         folder = run_folder(ws, "05_ship")
         put(folder, "ship.md", ship)
@@ -601,7 +661,8 @@ class ShipW1W2Test(TmpCase):
         ws, _, sha = self._repo(remote="https://gitlab.com/acme/shop.git")
         mr = {"state": "opened", "source_branch": BRANCH, "sha": sha, "web_url": GL_URL}
         notes = [{"id": 1, "body": self._review(sha), "system": False}]
-        code, fact, msg = self._run_ship(ws, "Merge request: %s\n" % GL_URL, self._fake_glab(mr, notes))
+        code, fact, msg = self._run_ship_mocked(ws, "Merge request: %s\n" % GL_URL, "glab",
+                                                self._glab_handler(mr, notes))
         self.assertEqual(code, 0, fact + " / " + msg)
         self.assertIn(GL_URL, fact)
 
@@ -619,7 +680,8 @@ class ShipW1W2Test(TmpCase):
         mr = {"state": "opened", "source_branch": BRANCH, "sha": sha, "web_url": GL_URL}
         page1 = [{"id": i, "body": "comment %d" % i, "system": False} for i in range(1, 101)]
         page2 = [{"id": 101, "body": self._review(sha), "system": False}]
-        code, fact, msg = self._run_ship(ws, "Merge request: %s\n" % GL_URL, self._fake_glab(mr, [page1, page2]))
+        code, fact, msg = self._run_ship_mocked(ws, "Merge request: %s\n" % GL_URL, "glab",
+                                                self._glab_handler(mr, [page1, page2]))
         self.assertEqual(code, 0, fact + " / " + msg)
 
     def test_gitlab_risky_review_on_second_page_overrides_clean_on_first(self):
@@ -628,32 +690,36 @@ class ShipW1W2Test(TmpCase):
         page1 = ([{"id": 1, "body": self._review(sha), "system": False}]
                  + [{"id": i, "body": "note %d" % i, "system": False} for i in range(2, 101)])
         page2 = [{"id": 101, "body": self._review(sha, risky="Risky: 1 item"), "system": False}]
-        code, fact, msg = self._run_ship(ws, "Merge request: %s\n" % GL_URL, self._fake_glab(mr, [page1, page2]))
+        code, fact, msg = self._run_ship_mocked(ws, "Merge request: %s\n" % GL_URL, "glab",
+                                                self._glab_handler(mr, [page1, page2]))
         self.assertEqual(code, 1, fact + " / " + msg)
 
     def test_gitlab_malformed_state_and_notes_is_person_check(self):
+        import json
+
         ws, _, sha = self._repo(remote="https://gitlab.com/acme/shop.git")
         for bad_mr in ({"state": [], "source_branch": BRANCH, "sha": sha},
                        {"state": {}, "source_branch": BRANCH, "sha": sha},
                        {"state": None, "source_branch": BRANCH, "sha": sha},
                        {"state": 123, "source_branch": BRANCH, "sha": sha}):
             with self.subTest(bad_mr=bad_mr):
-                code, _, msg = self._run_ship(ws, "Merge request: %s\n" % GL_URL, self._fake_glab(bad_mr, []))
+                code, _, msg = self._run_ship_mocked(ws, "Merge request: %s\n" % GL_URL, "glab",
+                                                     self._glab_handler(bad_mr, []))
                 self.assertEqual(code, 4, msg)
                 self.assertIn("unexpected answer", msg)
         good_mr = {"state": "opened", "source_branch": BRANCH, "sha": sha, "web_url": GL_URL}
         for bad_notes in ([{"id": [], "body": self._review(sha), "system": False}],):
             with self.subTest(bad_notes=bad_notes):
-                code, _, msg = self._run_ship(ws, "Merge request: %s\n" % GL_URL, self._fake_glab(good_mr, bad_notes))
+                code, _, msg = self._run_ship_mocked(ws, "Merge request: %s\n" % GL_URL, "glab",
+                                                     self._glab_handler(good_mr, bad_notes))
                 self.assertEqual(code, 0, msg)
-        bad_notes_cli = self._fake_cli("glab", (
-            "import json, sys\n"
-            "if 'notes' in sys.argv[4]:\n"
-            "    print(json.dumps('not-a-list'))\n"
-            "else:\n"
-            "    print(json.dumps(%r))\n" % good_mr
-        ))
-        code, _, msg = self._run_ship(ws, "Merge request: %s\n" % GL_URL, bad_notes_cli)
+
+        def bad_notes_handler(args):
+            if "notes" in args[3]:
+                return 0, json.dumps("not-a-list"), ""
+            return 0, json.dumps(good_mr), ""
+
+        code, _, msg = self._run_ship_mocked(ws, "Merge request: %s\n" % GL_URL, "glab", bad_notes_handler)
         self.assertEqual(code, 4, msg)
         self.assertIn("unexpected answer", msg)
 
@@ -661,17 +727,20 @@ class ShipW1W2Test(TmpCase):
         ws, _, sha = self._repo(remote="https://gitlab.com/acme/other.git")
         mr = {"state": "opened", "source_branch": BRANCH, "sha": sha, "web_url": GL_URL}
         notes = [{"id": 1, "body": self._review(sha), "system": False}]
-        code, _, msg = self._run_ship(ws, "Merge request: %s\n" % GL_URL, self._fake_glab(mr, notes))
+        code, _, msg = self._run_ship_mocked(ws, "Merge request: %s\n" % GL_URL, "glab",
+                                             self._glab_handler(mr, notes))
         self.assertEqual(code, 4, msg)
 
         ws2, _, _ = self._repo(remote="https://gitlab.com/acme/shop.git")
         mr_stale = {"state": "opened", "source_branch": BRANCH, "sha": OLD_SHA, "web_url": GL_URL}
-        code, _, msg = self._run_ship(ws2, "Merge request: %s\n" % GL_URL, self._fake_glab(mr_stale, notes))
+        code, _, msg = self._run_ship_mocked(ws2, "Merge request: %s\n" % GL_URL, "glab",
+                                             self._glab_handler(mr_stale, notes))
         self.assertEqual(code, 1, msg)
 
         mr_bad_url = {"state": "opened", "source_branch": BRANCH, "sha": sha,
                       "web_url": "https://gitlab.com/acme/evil/-/merge_requests/12"}
-        code, _, msg = self._run_ship(ws2, "Merge request: %s\n" % GL_URL, self._fake_glab(mr_bad_url, notes))
+        code, _, msg = self._run_ship_mocked(ws2, "Merge request: %s\n" % GL_URL, "glab",
+                                             self._glab_handler(mr_bad_url, notes))
         self.assertEqual(code, 4, msg)
 
     def test_stale_pr_head_and_unrelated_repo_rejected(self):
@@ -713,6 +782,8 @@ class ShipW1W2Test(TmpCase):
             "See http://github.com/acme/shop/pull/12\n",
             ("See https://unknown.example/acme/shop/pull/12?tab=overview\n\n"
              "Commit: %s\n\nMatches spec: yes\nReviewed commit: %s\n\nRisky: none\n" % (sha, sha)),
+            ("Review: [CL 42](https://review.example.com/c/shop/+/42)\n\n"
+             "Commit: %s\n\nMatches spec: yes\nReviewed commit: %s\n\nRisky: none\n" % (sha, sha)),
         ):
             with self.subTest(ship=ship):
                 code, _, msg = self._run_ship(ws, ship, make_tmp())
@@ -723,6 +794,34 @@ class ShipW1W2Test(TmpCase):
         ship = "Commit: %s\n\nMatches spec: yes\nReviewed commit: %s\n\nRisky: none\n" % (sha, sha)
         code, fact, msg = self._run_ship(ws, ship)
         self.assertEqual(code, 0, fact + " / " + msg)
+        # CRLF line endings must also parse cleanly
+        folder = run_folder(ws, "05_ship")
+        with open(os.path.join(folder, "ship.md"), "wb") as handle:
+            handle.write(ship.replace("\n", "\r\n").encode("utf-8"))
+        code, fact, msg = run_check("05_ship", ws, folder)[:3]
+        self.assertEqual(code, 0, fact + " / " + msg)
+
+    def test_plain_commit_must_match_local_head(self):
+        ws, root, old_landed = self._repo(branch="main", commit_on_default=True,
+                                          remote="https://github.com/acme/shop.git", with_origin_head=True)
+        subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "newer"], cwd=root, check=True)
+        ship = "Commit: %s\n\nMatches spec: yes\nReviewed commit: %s\n\nRisky: none\n" % (old_landed, old_landed)
+        code, fact, msg = self._run_ship(ws, ship)
+        self.assertEqual(code, 1, fact + " / " + msg)
+        self.assertIn("HEAD", msg)
+
+    def test_plain_commit_does_not_fall_back_to_other_remote(self):
+        ws, root, sha = self._repo(branch="main", commit_on_default=True,
+                                   remote="https://github.com/acme/shop.git", with_origin_head=False)
+        subprocess.run(["git", "remote", "add", "upstream", "https://github.com/acme/upstream.git"],
+                       cwd=root, check=True, capture_output=True)
+        subprocess.run(["git", "update-ref", "refs/remotes/upstream/main", "refs/heads/main"],
+                       cwd=root, check=True, capture_output=True)
+        subprocess.run(["git", "symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/main"],
+                       cwd=root, check=True, capture_output=True)
+        ship = "Commit: %s\n\nMatches spec: yes\nReviewed commit: %s\n\nRisky: none\n" % (sha, sha)
+        code, fact, msg = self._run_ship(ws, ship)
+        self.assertEqual(code, 4, fact + " / " + msg)
 
     def test_plain_commit_requires_separate_full_reviewed_commit(self):
         ws, _, sha = self._repo(branch="main", commit_on_default=True)
@@ -765,6 +864,7 @@ class ShipW1W2Test(TmpCase):
         ws, _, sha = self._repo(remote="https://github.com/acme/shop.git")
         for bad_body in (
             "Commit: %s\nNot reviewed: %s\n\nRisky: none\n" % (OLD_SHA, sha),
+            "Commit: %s\nNot reviewed: %s\n\nRisky: none\n" % (sha, sha),
             "Commit: %s\n\nRisky: none\n" % sha[:7],
             "Reviewed %s earlier.\n\nRisky: none\n" % sha,
             "Commit: %s\nCommit: %s\n\nRisky: none\n" % (OLD_SHA, sha),
@@ -795,6 +895,12 @@ class ShipW1W2Test(TmpCase):
             {"body": clean, "createdAt": "2026-12-20T11:00:00Z"},
         ], "headRefName": BRANCH, "headRefOid": sha, "url": URL}
         self.assertEqual(self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(data))[0], 1)
+
+        # Clean with CRLF endings passes
+        crlf_clean = "Matches spec: yes\r\nReviewed commit: %s\r\n\r\nRisky: none\r\n" % sha
+        data = {"state": "OPEN", "comments": [{"body": crlf_clean}],
+                "headRefName": BRANCH, "headRefOid": sha, "url": URL}
+        self.assertEqual(self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(data))[0], 0)
 
         # Clean followed by risky without SHA -> fails
         data = {"state": "OPEN", "comments": [{"body": clean}, {"body": "Risky: 2 items\n"}],

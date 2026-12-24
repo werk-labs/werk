@@ -28,15 +28,15 @@ PR_MR_PATH = re.compile(
     re.IGNORECASE,
 )
 DECLARED_URL_LINE = re.compile(
-    r"^[ \t]*(?:[-*][ \t]+)?(?:pull request|merge request|review|pr|mr):[ \t]*(\S+)",
+    r"^[ \t]*(?:[-*][ \t]+)?(?:pull request|merge request|review|pr|mr):[ \t]*(.+?)[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
+)
+MD_LINK_RE = re.compile(
+    r"\[[^\]]*\]\(<?(https?://[^>\s)]+)>?(?:\s+[\"'][^\"']*[\"'])?\)",
+    re.IGNORECASE,
 )
 SHIP_COMMIT_LINE = re.compile(
     r"^[ \t]*(?:[-*][ \t]+)?commit:[ \t]*`?([0-9a-fA-F]{7,40})`?[ \t]*$",
-    re.IGNORECASE | re.MULTILINE,
-)
-REVIEW_COMMIT_LINE = re.compile(
-    r"^[ \t]*(?:[-*][ \t]+)?(?:reviewed[ -]commit|commit):[ \t]*`?([0-9a-fA-F]+)`?[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 REVIEWED_COMMIT_ONLY_LINE = re.compile(
@@ -53,8 +53,12 @@ GL_MAX_PAGES = 100
 UNEXPECTED = "unexpected answer"
 
 
+def _normalize_lines(text):
+    return (text or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def last_nonblank_line(body):
-    lines = [line.rstrip() for line in body.splitlines() if line.strip()]
+    lines = [line.rstrip() for line in _normalize_lines(body).splitlines() if line.strip()]
     return lines[-1] if lines else ""
 
 
@@ -70,12 +74,11 @@ def is_risky_none(body):
     return bool(line) and bool(RISKY_NONE.match(line))
 
 
-def review_names_commit(body, sha, require_reviewed_label=False):
-    """True when body has an explicit reviewed-commit field containing the exact full SHA."""
+def review_names_commit(body, sha, require_reviewed_label=True):
+    """True when body has an explicit Reviewed commit field containing the exact full SHA."""
     if not sha or not FULL_SHA_RE.match(sha):
         return False
-    pattern = REVIEWED_COMMIT_ONLY_LINE if require_reviewed_label else REVIEW_COMMIT_LINE
-    found = [match.lower() for match in pattern.findall(body)]
+    found = [match.lower() for match in REVIEWED_COMMIT_ONLY_LINE.findall(_normalize_lines(body))]
     return bool(found) and len(set(found)) == 1 and found[0] == sha.lower()
 
 
@@ -225,11 +228,16 @@ def _classify_shipping_target(content):
             if unknown is None:
                 unknown = ("unknown", url, host)
 
-    for line_match in DECLARED_URL_LINE.finditer(content):
-        value = line_match.group(1).strip("<>()[]`\"'")
-        if value.lower().startswith(("http://", "https://")):
-            consider(value, declared=True)
-    for token_match in URL_TOKEN.finditer(content):
+    normalized = _normalize_lines(content)
+    for line_match in DECLARED_URL_LINE.finditer(normalized):
+        line_value = line_match.group(1)
+        md_urls = [m.group(1) for m in MD_LINK_RE.finditer(line_value)]
+        if md_urls:
+            for md_url in md_urls:
+                consider(md_url, declared=True)
+        for token_match in URL_TOKEN.finditer(line_value):
+            consider(token_match.group(0), declared=True)
+    for token_match in URL_TOKEN.finditer(normalized):
         consider(token_match.group(0), declared=False)
 
     if unknown is not None:
@@ -382,22 +390,22 @@ def current_head_sha(folder):
 def default_branch(folder):
     """(branch name, ref to check) or (None, None) when git cannot tell.
 
-    When any remote exists, only the remote's authoritative default ref (refs/remotes/<remote>/HEAD)
-    is trusted; local branch names are never guessed.
+    When any remote exists, only the single shipping remote's authoritative default ref
+    (refs/remotes/<remote>/HEAD) is trusted; local branch names and other remotes are never guessed.
     """
     remotes = git_remotes(folder)
     if remotes:
-        for remote in remotes:
-            sym = git_run(folder, ["symbolic-ref", "--short", "refs/remotes/%s/HEAD" % remote])
-            if sym and sym.returncode == 0:
-                target = sym.stdout.strip()
-                if "/" not in target:
-                    continue
-                name = target.split("/", 1)[-1]
-                remote_ref = "refs/remotes/%s/%s" % (remote, name)
-                res = git_run(folder, ["show-ref", "--verify", "--quiet", remote_ref])
-                if res and res.returncode == 0:
-                    return name, remote_ref
+        remote = remotes[0]
+        sym = git_run(folder, ["symbolic-ref", "--short", "refs/remotes/%s/HEAD" % remote])
+        if sym and sym.returncode == 0:
+            target = sym.stdout.strip()
+            if "/" in target:
+                target_remote, name = target.split("/", 1)
+                if target_remote == remote:
+                    remote_ref = "refs/remotes/%s/%s" % (remote, name)
+                    res = git_run(folder, ["show-ref", "--verify", "--quiet", remote_ref])
+                    if res and res.returncode == 0:
+                        return name, remote_ref
         return None, None
     for name in ("main", "master"):
         ref = "refs/heads/" + name
@@ -455,7 +463,7 @@ def check_review_bodies(kind, url, state, entries, head, sha, branch, local_sha)
     latest = reviews[-1]
     if not is_risky_none(latest):
         return verdict(fact, "the review reports risky items; an owner pass is needed", FAIL)
-    if not review_names_commit(latest, sha, require_reviewed_label=False):
+    if not review_names_commit(latest, sha, require_reviewed_label=True):
         return verdict(fact, "the review does not name commit %s" % sha[:7], FAIL)
     if kind == "pull request":
         return verdict(fact, "pull request %s, review comment found" % state.lower(), 0)
@@ -463,6 +471,7 @@ def check_review_bodies(kind, url, state, entries, head, sha, branch, local_sha)
 
 
 def check_plain_commit(ws, content, matches):
+    content = _normalize_lines(content)
     values = [m.group(1).lower() for m in matches]
     if len(set(values)) != 1:
         return verdict("ship.md: multiple conflicting commit lines",
@@ -475,6 +484,13 @@ def check_plain_commit(ws, content, matches):
                        "commit %s was not found" % given, FAIL)
     full_sha = resolved.stdout.strip().lower()
     short_sha = full_sha[:7]
+    local_sha = current_head_sha(ws)
+    if not local_sha or not FULL_SHA_RE.match(local_sha):
+        return verdict("ship.md: commit %s; local HEAD: unknown" % short_sha,
+                       "local HEAD commit is unknown: decide by hand", PERSON)
+    if full_sha != local_sha.lower():
+        return verdict("ship.md: commit %s; local HEAD is %s" % (short_sha, local_sha[:7]),
+                       "commit %s does not match local HEAD %s" % (short_sha, local_sha[:7]), FAIL)
     branch_name, ref = default_branch(ws)
     if not branch_name:
         return verdict("ship.md: commit %s; default branch: unknown" % short_sha,
@@ -502,7 +518,7 @@ def main():
     if not os.path.isfile(path):
         return verdict("ship.md: not found", "ship.md names no pull request link", FAIL)
     with open(path, encoding="utf-8", errors="replace") as handle:
-        content = handle.read()
+        content = _normalize_lines(handle.read())
     ws = sys.argv[1]  # the workspace, inside the session root's repository
 
     target = _classify_shipping_target(content)
