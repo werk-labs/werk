@@ -15,7 +15,7 @@ For a change that keeps behaviour as it is, such as a typo, a comment or a renam
 For any change to behaviour.
 - The five stages: 01_spec, 02_plan, 03_build, 04_verify, 05_ship.
 - The run is named by `ws make run <slug>`, with the slug taken from the branch name after its last slash: branch `feat/login-limit` gives `login-limit`.
-- Every run file is committed on that branch, except shipping bookkeeping (`05_ship`'s `ship.md`, `check.md`, and verdict digest), which stays outside the reviewed branch so the reviewed commit does not change.
+- Every run file is committed on that branch, except the ones of 05_ship: they come after the reviewed commit has landed, as its contract says.
 
 ## Stepping up
 

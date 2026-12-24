@@ -21,7 +21,7 @@
     },
     {
       "title": "Ship",
-      "job": "Open the pull request or merge request, or land a reviewed commit on the default branch, with the checks table and the review comment."
+      "job": "Open the pull request with the checks table and the review comment."
     }
   ],
   "protected": [],

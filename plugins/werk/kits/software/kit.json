@@ -24,17 +24,17 @@
     },
     {
       "title": "Ship",
-      "job": "Open the pull request or merge request, or land a reviewed commit on the default branch, with the checks table and the review comment."
+      "job": "Open the pull request with the checks table and the review comment."
     }
   ],
   "protected": [],
   "rendered": [
     "_review/"
   ],
-  "review_artifact": "the pull request, merge request, or shipped commit",
+  "review_artifact": "the pull request",
   "review_stage": "05_ship",
   "hard_rules": [
-    "Every change goes through a short branch and a pull request or merge request, unless the workspace lands reviewed commits directly on the default branch.",
+    "Every change goes through a short branch and a review; only the reviewed commit lands on the default branch, by pull request unless the owner said otherwise.",
     "Name the lane, small or full, in one line before you start; a small change skips the stages: [_shared/lanes.md](_shared/lanes.md)."
   ],
   "tools": [
