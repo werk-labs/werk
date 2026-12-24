@@ -148,7 +148,7 @@ class CliTest(TmpCase):
         import sys
 
         sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-        from helpers import make_workspace
+        from helpers import as_owner, make_workspace
         from werk import cli, paths
 
         ws, _, _ = make_workspace("root")
@@ -164,17 +164,9 @@ class CliTest(TmpCase):
 
         here = os.getcwd()
         os.chdir(ws)
-        fake_stdin = mock.Mock()
-        fake_stdin.isatty.return_value = True
-        clean = {k: v for k, v in os.environ.items()
-                 if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX",
-                              "CODEX_THREAD_ID", "CODEX_CI", "ANTIGRAVITY_AGENT",
-                              "GROK_BUILD", "CURSOR_AGENT", "AI_AGENT")}
         try:
             out, err = io.StringIO(), io.StringIO()
-            with mock.patch.dict(os.environ, clean, clear=True), \
-                    mock.patch.object(sys, "stdin", fake_stdin), \
-                    mock.patch.object(paths, "_read_config", reader), \
+            with as_owner(), mock.patch.object(paths, "_read_config", reader), \
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = cli.main(argv)
         finally:

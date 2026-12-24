@@ -361,7 +361,7 @@ _PATCH_FILE = re.compile(r"^\*\*\* (?:Update|Add|Delete|Move to) File:\s*(.+?)\s
 
 def _is_antigravity(payload):
     # type: (dict) -> bool
-    if paths.is_antigravity_env():
+    if os.environ.get("WERK_HARNESS") == "antigravity":
         return True
     return isinstance(payload.get("toolCall"), dict) or "hookEventName" in payload
 

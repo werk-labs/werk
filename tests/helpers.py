@@ -1,3 +1,4 @@
+import contextlib
 import importlib.util
 import json
 import os
@@ -18,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 PLUGIN = os.path.join(ROOT, "plugins", "werk")
 sys.path.insert(0, os.path.join(PLUGIN, "lib"))
 
-from werk import guard, kitfile, runs  # noqa: E402 (the path above finds them)
+from werk import check, guard, kitfile, runs  # noqa: E402 (the path above finds them)
 
 _made = []
 
@@ -37,54 +38,22 @@ def run_ws(args, cwd, stdin="", env=None):
     )
 
 
-_AGENT_VARS = ("WERK_HARNESS", "PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT", "CODEX_PLUGIN_ROOT",
-               "GROK_PLUGIN_ROOT", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX",
-               "CODEX_THREAD_ID", "CODEX_CI", "ANTIGRAVITY_AGENT",
-               "GROK_BUILD", "CURSOR_AGENT", "AI_AGENT")
-
-
-def _run_ws_simulated_tty(args, cwd, env=None):
-    """Run ws in a subprocess with sys.stdin.isatty() returning True and no agent env vars."""
-    clean = {k: v for k, v in os.environ.items() if k not in _AGENT_VARS}
-    if env:
-        clean.update(env)
-    lib_dir = os.path.join(PLUGIN, "lib")
-    ws_bin = os.path.join(PLUGIN, "bin", "ws")
-    wrapper = (
-        "import io, sys\n"
-        "sys.path.insert(0, %r)\n"
-        "class _TTY(io.StringIO):\n"
-        "    def isatty(self):\n"
-        "        return True\n"
-        "sys.stdin = _TTY('')\n"
-        "from werk.cli import main\n"
-        "sys.exit(main([%r] + sys.argv[1:]))\n"
-        % (lib_dir, ws_bin)
-    )
-    return subprocess.run(
-        [sys.executable, "-I", "-B", "-c", wrapper] + list(args),
-        cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=clean,
-    )
+@contextlib.contextmanager
+def as_owner(isatty=True, **env):
+    """This process as the owner at a terminal: a stdin that is one, and no agent variable but env."""
+    clean = {name: value for name, value in os.environ.items() if name not in check.AGENT_VARS}
+    with mock.patch.dict(os.environ, dict(clean, **env), clear=True), \
+            mock.patch.object(sys, "stdin", mock.Mock(isatty=lambda: isatty)):
+        yield
 
 
 def run_ws_as_owner(args, cwd, env=None):
-    """Run ws with a real tty on stdin and no agent env vars, as the owner at a terminal."""
-    clean = {k: v for k, v in os.environ.items() if k not in _AGENT_VARS}
-    if env:
-        clean.update(env)
-    cmd = [sys.executable, "-I", "-B", os.path.join(PLUGIN, "bin", "ws")] + list(args)
-    if os.name == "nt":
-        return _run_ws_simulated_tty(args, cwd, env=env)
-    import pty
-    master, slave = pty.openpty()
-    try:
-        return subprocess.run(
-            cmd, cwd=cwd, stdin=slave, capture_output=True,
-            text=True, encoding="utf-8", errors="replace", env=clean,
-        )
-    finally:
-        os.close(slave)
-        os.close(master)
+    """run_ws as the owner at a terminal."""
+    code = ("import sys; sys.path.insert(0, %r); sys.stdin.isatty = lambda: True; from werk.cli import main; "
+            "sys.exit(main([%r] + sys.argv[1:]))" % (os.path.join(PLUGIN, "lib"), os.path.join(PLUGIN, "bin", "ws")))
+    clean = {name: value for name, value in os.environ.items() if name not in check.AGENT_VARS}
+    return subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-c", code] + list(args), cwd=cwd, input="", capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", env=dict(clean, **(env or {})))
 
 
 def safe_rmtree(path):

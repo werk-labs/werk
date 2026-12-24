@@ -71,7 +71,9 @@ def _read_hook_payload(stdin):
 
 
 def _is_antigravity_payload(payload):
-    if paths.is_antigravity_env():
+    if os.environ.get("WERK_HARNESS") == "antigravity":
+        return True
+    if os.environ.get("PLUGIN_ROOT") and not os.environ.get("CLAUDE_PLUGIN_ROOT"):
         return True
     return isinstance(payload, dict) and ("hookEventName" in payload or "workspacePaths" in payload)
 

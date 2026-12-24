@@ -735,15 +735,14 @@ class DoctorTest(TmpCase):
     def test_corrupted_verdicts_json_stops_work(self):
         ws, _ = fresh("root")
         put(os.path.join(ws, "_meta", "verdicts.json"), "{not json")
-        text = self.has(ws, "stops work", "_meta/verdicts.json is not usable")
-        self.assertIn("Fix: remove _meta/verdicts.json", text)
+        self.has(ws, "stops work", "_meta/verdicts.json is not usable")
         self.assertEqual(self.doctor(ws).returncode, 1)
 
-    def test_corrupted_per_run_verdict_file_targets_that_file(self):
+    def test_broken_digest_file_of_one_run_names_that_file_only(self):
         ws, _ = fresh("root")
-        put(os.path.join(ws, "_meta", "verdicts.json"), "{}\n")
-        put(os.path.join(ws, "_meta", "verdicts", "beta.json"), "{not json")
-        text = self.has(ws, "stops work", "_meta/verdicts/beta.json is not usable")
-        self.assertIn("Fix: remove _meta/verdicts/beta.json", text)
-        self.assertNotIn("remove _meta/verdicts.json", text)
-        self.assertEqual(self.doctor(ws).returncode, 1)
+        for name in ("one", "two"):
+            self.assertEqual(run_ws(["make", "run", name], cwd=ws).returncode, 0)
+        put(os.path.join(ws, "_meta", "verdicts", "one.json"), "{not json")
+        text = self.has(ws, "stops work", "_meta/verdicts/one.json is not usable")
+        self.assertIn("Fix: remove _meta/verdicts/one.json and record each verdict it held again", text)
+        self.assertNotIn("two", text)

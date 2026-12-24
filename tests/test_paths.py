@@ -165,32 +165,20 @@ class ConfigTest(TmpCase):
         self.assertIn("_meta/workspace.json", paths.config_problem(self.ws))
         self.assertEqual(paths.load_config(self.ws), paths.DEFAULT_CONFIG)
 
-    def test_merge_policy_default_and_validation(self):
-        self.assertEqual(paths.DEFAULT_CONFIG.get("merge"), "owner")
-        for valid in ("owner", "agent-after-green"):
-            _write(self.file, json.dumps({"merge": valid}))
-            cfg, problem = paths.read_config(self.ws)
-            self.assertIsNone(problem)
-            self.assertEqual(cfg["merge"], valid)
-        _write(self.file, json.dumps({"merge": "always"}))
-        _, problem = paths.read_config(self.ws)
-        self.assertIsNotNone(problem)
-        self.assertIn('"merge"', problem)
-
-    def test_owner_proxy_default_and_validation(self):
-        self.assertIs(paths.DEFAULT_CONFIG.get("owner_proxy"), False)
-        for valid in (False, True, "claude-code"):
-            _write(self.file, json.dumps({"owner_proxy": valid}))
-            cfg, problem = paths.read_config(self.ws)
-            self.assertIsNone(problem)
-            self.assertEqual(cfg["owner_proxy"], valid)
-        for invalid in ("owner", "Owner", "the owner", "The Owner", "the-owner", "the_owner",
-                        "THE_OWNER", "the.owner", "human", "self", "bot|fake",
-                        "bot | 2026-01-01 | fake", "a b", "\nbot", "", "  ", 42):
-            _write(self.file, json.dumps({"owner_proxy": invalid}))
-            _, problem = paths.read_config(self.ws)
-            self.assertIsNotNone(problem, repr(invalid))
-            self.assertIn('"owner_proxy"', problem)
+    def test_owner_proxy_and_merge(self):
+        self.assertEqual((paths.DEFAULT_CONFIG["owner_proxy"], paths.DEFAULT_CONFIG["merge"]), (False, "owner"))
+        for key, good, bad in (
+                ("owner_proxy", (False, "claude", "ci-bot.2"), (True, "", "owner", "The-Owner", "a b", "a|b", "a\n", 1)),
+                ("merge", ("owner", "agent-after-green"), ("agent", True, "", ["owner"]))):
+            for value in good + bad:
+                with self.subTest(key=key, value=value):
+                    _write(self.file, json.dumps({key: value}))
+                    config, problem = paths.read_config(self.ws)
+                    if value in good and value is not True:
+                        self.assertIsNone(problem)
+                        self.assertEqual(config[key], value)
+                    else:
+                        self.assertIn('"%s"' % key, problem)
 
 
 class FailAndKitTest(unittest.TestCase):

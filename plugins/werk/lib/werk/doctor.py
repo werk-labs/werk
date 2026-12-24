@@ -141,12 +141,11 @@ def _links(ws, config):
 def _verdicts(ws, config=None):
     problems = []
     config = paths.load_config(ws) if config is None else config
-    digests, problem, bad_path = runs.read_verdicts_detail(ws)
-    if problem is not None:
-        shown = paths.one_line(bad_path)
+    tampered, unusable = runs.tampered_verdicts(ws, config)
+    for name, why in unusable:
         problems.append((STOPS, _fix(
-            "%s is not usable (%s)" % (shown, problem),
-            "remove %s and record each verdict again with ws check" % shlex.quote(bad_path))))
+            "%s is not usable (%s)" % (name, why),
+            "remove %s and record each verdict it held again with ws check" % name)))
     for run in runs.runs(ws, config):
         for stage in runs.stages(ws):
             found = runs.verdict(ws, stage, run)
@@ -154,7 +153,7 @@ def _verdicts(ws, config=None):
                 problems.append((STOPS, _fix(
                     "The verdict of %s%s has a first line that is neither \"pass\" nor \"fail: <why>\""
                     % (stage, _shown(run)), _record_again(stage, run))))
-            elif found is not None and problem is None and runs.verdict_tampered(ws, stage, run, digests, config):
+            elif (stage, run) in tampered:
                 problems.append((STOPS, _fix(
                     "The verdict of %s%s does not match its recorded digest"
                     % (stage, _shown(run)), _record_again(stage, run))))
