@@ -327,7 +327,7 @@ class VerifyCheckTest(TmpCase):
 
 BRANCH = "feat/login"
 GH_ARGS = ('if [ "$#" -ne 5 ] || [ "$1" != pr ] || [ "$2" != view ] || [ "$3" != "%s" ] \\\n'
-           '   || [ "$4" != --json ] || [ "$5" != state,comments,headRefName,headRefOid ]; then\n'
+           '   || [ "$4" != --json ] || [ "$5" != state,comments,headRefName,headRefOid,url ]; then\n'
            '  echo "fake gh: unexpected arguments: $*" >&2\n  exit 97\nfi\n' % URL)
 
 
@@ -340,7 +340,7 @@ class ShipCheckTest(TmpCase):
             with open(py, "w", encoding="utf-8") as handle:
                 handle.write(
                     "import sys\n"
-                    "want = ['pr', 'view', %r, '--json', 'state,comments,headRefName,headRefOid']\n"
+                    "want = ['pr', 'view', %r, '--json', 'state,comments,headRefName,headRefOid,url']\n"
                     "if sys.argv[1:] != want:\n"
                     "    sys.stderr.write('fake gh: unexpected arguments: ' + ' '.join(sys.argv[1:]) + '\\n')\n"
                     "    sys.exit(97)\n"
@@ -370,47 +370,65 @@ class ShipCheckTest(TmpCase):
     def gh_answers(self, data):
         return self._write_gh(stdout_text=json.dumps(data) + "\n")
 
-    def gh_prints(self, state, bodies, head=BRANCH, sha=SHA):
+    def gh_prints(self, state, bodies, head=BRANCH, sha=SHA, url=URL):
         data = {"state": state, "comments": [{"body": body} for body in bodies],
-                "headRefName": head}
+                "headRefName": head, "url": url}
         if sha is not None:
             data["headRefOid"] = sha
         return self.gh_answers(data)
 
-    def check(self, path, ship="Pull request: %s\n" % URL, layout="root", detached=False):
-        """Run the check in a workspace whose repository has one commit on BRANCH."""
+    def _init_repo(self, layout="root", detached=False, remote="https://github.com/acme/shop.git"):
         ws = workspace(layout)
         root = ws if layout == "root" else os.path.dirname(ws)
         for args in (["init", "-q"], ["symbolic-ref", "HEAD", "refs/heads/" + BRANCH],
                      ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty",
                       "-m", "start"]) + ((["checkout", "-q", "--detach"],) if detached else ()):
             subprocess.run(["git"] + args, cwd=root, check=True, capture_output=True)
+        if remote:
+            subprocess.run(["git", "remote", "add", "origin", remote], cwd=root, check=True, capture_output=True)
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True,
+                             text=True).stdout.strip()
+        return ws, root, sha
+
+    def _run_ship(self, ws, path, ship="Pull request: %s\n" % URL):
         folder = run_folder(ws, "05_ship")
         if ship is not None:
             put(folder, "ship.md", ship)
         return run_check("05_ship", ws, folder, path)[:3]
 
+    def check(self, path, ship="Pull request: %s\n" % URL, layout="root", detached=False):
+        """Run the check in a workspace whose repository has one commit on BRANCH."""
+        ws, _, _ = self._init_repo(layout, detached)
+        return self._run_ship(ws, path, ship)
+
+    def _review(self, sha, label="Reviewed commit", risky="Risky: none"):
+        return "Matches spec: yes\n%s: %s\n\n%s\n" % (label, sha, risky)
+
     def test_ship_is_for_this_branch_in_both_layouts(self):
         fact = URL + ": OPEN, 1 comments, 1 review comments"
         for layout in LAYOUTS:
             with self.subTest(layout=layout):
-                self.assertEqual(self.check(self.gh_prints("OPEN", [REVIEW]), layout=layout),
+                ws, _, sha = self._init_repo(layout)
+                self.assertEqual(self._run_ship(ws, self.gh_prints("OPEN", [self._review(sha)], sha=sha)),
                                  (0, fact, "pull request open, review comment found"))
-                self.assertEqual(self.check(self.gh_prints("OPEN", [REVIEW], head="other"), layout=layout),
+                self.assertEqual(self._run_ship(ws, self.gh_prints("OPEN", [self._review(sha)], head="other", sha=sha)),
                                  (4, fact, "the pull request is for branch other, this is branch %s" % BRANCH))
 
     def test_ship_on_a_detached_head_is_a_person_check(self):
         for layout in LAYOUTS:
             with self.subTest(layout=layout):
-                self.assertEqual(self.check(self.gh_prints("OPEN", [REVIEW]), layout=layout, detached=True)[2],
+                ws, _, sha = self._init_repo(layout, detached=True)
+                self.assertEqual(self._run_ship(ws, self.gh_prints("OPEN", [self._review(sha)], sha=sha))[2],
                                  "the pull request is for branch %s, this is branch HEAD" % BRANCH)
 
     def test_ship_without_head_ref_name_is_a_person_check(self):
-        for data in ({"state": "OPEN", "comments": [{"body": REVIEW}]},
-                     {"state": "OPEN", "comments": [{"body": REVIEW}], "headRefName": ""},
-                     {"state": "OPEN", "comments": [{"body": REVIEW}], "headRefName": 7}):
+        ws, _, sha = self._init_repo()
+        review = self._review(sha)
+        for data in ({"state": "OPEN", "comments": [{"body": review}], "headRefOid": sha, "url": URL},
+                     {"state": "OPEN", "comments": [{"body": review}], "headRefName": "", "headRefOid": sha, "url": URL},
+                     {"state": "OPEN", "comments": [{"body": review}], "headRefName": 7, "headRefOid": sha, "url": URL}):
             with self.subTest(data=data):
-                self.assertEqual(self.check(self.gh_answers(data)),
+                self.assertEqual(self._run_ship(ws, self.gh_answers(data)),
                                  (4, URL + ": OPEN, 1 comments, 1 review comments",
                                   "the pull request is for branch unknown, this is branch %s" % BRANCH))
 
@@ -429,35 +447,42 @@ class ShipCheckTest(TmpCase):
         for ship in ("Opened (%s).\n" % URL, "Opened %s." % URL, "Opened %s. Done.\n" % URL, "[%s]" % URL,
                      "<%s>" % URL, "`%s`" % URL, '"%s"' % URL, "'%s'" % URL, "%s, then %s;" % (URL, URL), URL):
             with self.subTest(ship=ship):
-                self.assertEqual(self.check(self.gh_prints("OPEN", [REVIEW]), ship)[0], 0)
+                ws, _, sha = self._init_repo()
+                self.assertEqual(self._run_ship(ws, self.gh_prints("OPEN", [self._review(sha)], sha=sha), ship)[0], 0)
 
     def test_ship_merged_with_review_passes(self):
-        self.assertEqual(self.check(self.gh_prints("MERGED", ["lgtm", REVIEW])),
+        ws, _, sha = self._init_repo()
+        self.assertEqual(self._run_ship(ws, self.gh_prints("MERGED", ["lgtm", self._review(sha)], sha=sha)),
                          (0, URL + ": MERGED, 2 comments, 1 review comments",
                           "pull request merged, review comment found"))
 
     def test_ship_open_with_review_passes(self):
-        self.assertEqual(self.check(self.gh_prints("OPEN", [REVIEW])),
+        ws, _, sha = self._init_repo()
+        self.assertEqual(self._run_ship(ws, self.gh_prints("OPEN", [self._review(sha)], sha=sha)),
                          (0, URL + ": OPEN, 1 comments, 1 review comments", "pull request open, review comment found"))
 
     def test_ship_risky_two_items_fails(self):
-        self.assertEqual(self.check(self.gh_prints("OPEN", ["Commit: %s\n\nRisky: 2 items  \n\n" % SHA])),
+        ws, _, sha = self._init_repo()
+        self.assertEqual(self._run_ship(ws, self.gh_prints("OPEN", ["Commit: %s\n\nRisky: 2 items  \n\n" % sha], sha=sha)),
                          (1, URL + ": OPEN, 1 comments, 1 review comments",
                           "the review reports risky items; an owner pass is needed"))
 
     def test_ship_open_without_review_fails(self):
+        ws, _, sha = self._init_repo()
         for body in ("Risky: none, I think", "Matches\n    Risky: none\n"):
             with self.subTest(body=body):
-                self.assertEqual(self.check(self.gh_prints("OPEN", [body])),
+                self.assertEqual(self._run_ship(ws, self.gh_prints("OPEN", [body], sha=sha)),
                                  (1, URL + ": OPEN, 1 comments, 0 review comments",
                                   "the pull request has no review comment"))
 
     def test_ship_merged_without_review_fails(self):
-        self.assertEqual(self.check(self.gh_prints("MERGED", [])),
+        ws, _, sha = self._init_repo()
+        self.assertEqual(self._run_ship(ws, self.gh_prints("MERGED", [], sha=sha)),
                          (1, URL + ": MERGED, 0 comments, 0 review comments", "the pull request has no review comment"))
 
     def test_ship_closed_fails(self):
-        self.assertEqual(self.check(self.gh_prints("CLOSED", [REVIEW])),
+        ws, _, sha = self._init_repo()
+        self.assertEqual(self._run_ship(ws, self.gh_prints("CLOSED", [self._review(sha)], sha=sha)),
                          (1, URL + ": CLOSED, 1 comments, 1 review comments",
                           "the pull request was closed without a merge"))
 
@@ -480,21 +505,19 @@ class ShipCheckTest(TmpCase):
     def test_ship_gh_answer_of_wrong_shape_is_a_person_check(self):
         for data in ({"state": "OPEN"}, {"state": "OPEN", "comments": [{}]}, {"state": "OPEN", "comments": [""]},
                      {"state": "OPEN", "comments": {}}, {"state": "DRAFT", "comments": []}, [],
-                     {"state": "OPEN", "comments": [{"body": 3}]}):
+                     {"state": "OPEN", "comments": [{"body": 3}]}, {"state": [], "comments": []}):
             with self.subTest(data=data):
                 self.assertEqual(self.check(self.gh_answers(data)),
                                  (4, "ship.md: %s; gh: no answer" % URL,
                                   "gh could not read %s: unexpected answer" % URL))
 
 
-HEAD_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
 OLD_SHA = "deadbeef00112233445566778899aabbccddeeff"
 GL_URL = "https://gitlab.com/acme/shop/-/merge_requests/12"
-SHA_REVIEW = "Matches spec: yes\nCommit: %s\n\nRisky: none\n" % HEAD_SHA
 
 
 class ShipW1W2Test(TmpCase):
-    def _repo(self, branch=BRANCH, commit_on_default=True):
+    def _repo(self, branch=BRANCH, commit_on_default=True, remote=None, with_origin_head=False):
         ws = workspace("nested")
         root = os.path.dirname(ws)
         for args in (["init", "-q"], ["config", "user.name", "t"], ["config", "user.email", "t@example.com"],
@@ -510,7 +533,17 @@ class ShipW1W2Test(TmpCase):
             subprocess.run(["git", "switch", "-q", "main"], cwd=root, check=True, capture_output=True)
             subprocess.run(["git", "merge", "-q", "--ff-only", branch], cwd=root, check=True, capture_output=True)
             subprocess.run(["git", "switch", "-q", branch], cwd=root, check=True, capture_output=True)
+        if remote is not None:
+            subprocess.run(["git", "remote", "add", "origin", remote], cwd=root, check=True, capture_output=True)
+            if with_origin_head:
+                subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "refs/heads/main"],
+                               cwd=root, check=True, capture_output=True)
+                subprocess.run(["git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+                               cwd=root, check=True, capture_output=True)
         return ws, root, sha
+
+    def _review(self, sha, label="Reviewed commit", risky="Risky: none"):
+        return "Matches spec: yes\n%s: %s\n\n%s\n" % (label, sha, risky)
 
     def _fake_cli(self, name, script_body):
         folder = make_tmp()
@@ -535,17 +568,28 @@ class ShipW1W2Test(TmpCase):
             "print(json.dumps(%r))\n" % data
         ))
 
-    def _fake_glab(self, mr, notes):
+    def _fake_glab(self, mr, notes_pages):
+        if notes_pages and isinstance(notes_pages[0], dict):
+            pages = {1: notes_pages}
+        elif isinstance(notes_pages, list):
+            pages = {i + 1: page for i, page in enumerate(notes_pages)}
+        else:
+            pages = notes_pages
         return self._fake_cli("glab", (
-            "import json, sys\n"
+            "import json, re, sys\n"
             "args = sys.argv[1:]\n"
+            "mr = %r\n"
+            "pages = %r\n"
             "if args[:3] == ['api', '--hostname', 'gitlab.com'] and len(args) == 4:\n"
-            "    if args[3].endswith('/merge_requests/12'):\n"
-            "        print(json.dumps(%r)); sys.exit(0)\n"
-            "    if '/merge_requests/12/notes' in args[3]:\n"
-            "        print(json.dumps(%r)); sys.exit(0)\n"
+            "    endpoint = args[3]\n"
+            "    if endpoint.endswith('/merge_requests/12'):\n"
+            "        print(json.dumps(mr)); sys.exit(0)\n"
+            "    if '/merge_requests/12/notes' in endpoint:\n"
+            "        m = re.search(r'[?&]page=([0-9]+)', endpoint)\n"
+            "        page = int(m.group(1)) if m else 1\n"
+            "        print(json.dumps(pages.get(page, []))); sys.exit(0)\n"
             "sys.stderr.write('unexpected args: ' + ' '.join(args) + '\\n')\n"
-            "sys.exit(97)\n" % (mr, notes)
+            "sys.exit(97)\n" % (mr, pages)
         ))
 
     def _run_ship(self, ws, ship, path=None):
@@ -554,15 +598,15 @@ class ShipW1W2Test(TmpCase):
         return run_check("05_ship", ws, folder, path)[:3]
 
     def test_gitlab_mr_passes_with_matching_review(self):
-        ws, _, _ = self._repo()
-        mr = {"state": "opened", "source_branch": BRANCH, "sha": HEAD_SHA}
-        notes = [{"body": SHA_REVIEW, "system": False}]
+        ws, _, sha = self._repo(remote="https://gitlab.com/acme/shop.git")
+        mr = {"state": "opened", "source_branch": BRANCH, "sha": sha, "web_url": GL_URL}
+        notes = [{"id": 1, "body": self._review(sha), "system": False}]
         code, fact, msg = self._run_ship(ws, "Merge request: %s\n" % GL_URL, self._fake_glab(mr, notes))
         self.assertEqual(code, 0, fact + " / " + msg)
         self.assertIn(GL_URL, fact)
 
     def test_gitlab_mr_without_glab_is_person_check(self):
-        ws, _, _ = self._repo()
+        ws, _, _ = self._repo(remote="https://gitlab.com/acme/shop.git")
         folder = make_tmp()
         if os.name != "nt":
             os.symlink("/bin/sh", os.path.join(folder, "sh"))
@@ -570,58 +614,213 @@ class ShipW1W2Test(TmpCase):
         self.assertEqual(code, 4, msg)
         self.assertIn("glab", msg)
 
+    def test_gitlab_review_on_second_page_passes(self):
+        ws, _, sha = self._repo(remote="https://gitlab.com/acme/shop.git")
+        mr = {"state": "opened", "source_branch": BRANCH, "sha": sha, "web_url": GL_URL}
+        page1 = [{"id": i, "body": "comment %d" % i, "system": False} for i in range(1, 101)]
+        page2 = [{"id": 101, "body": self._review(sha), "system": False}]
+        code, fact, msg = self._run_ship(ws, "Merge request: %s\n" % GL_URL, self._fake_glab(mr, [page1, page2]))
+        self.assertEqual(code, 0, fact + " / " + msg)
+
+    def test_gitlab_risky_review_on_second_page_overrides_clean_on_first(self):
+        ws, _, sha = self._repo(remote="https://gitlab.com/acme/shop.git")
+        mr = {"state": "opened", "source_branch": BRANCH, "sha": sha, "web_url": GL_URL}
+        page1 = ([{"id": 1, "body": self._review(sha), "system": False}]
+                 + [{"id": i, "body": "note %d" % i, "system": False} for i in range(2, 101)])
+        page2 = [{"id": 101, "body": self._review(sha, risky="Risky: 1 item"), "system": False}]
+        code, fact, msg = self._run_ship(ws, "Merge request: %s\n" % GL_URL, self._fake_glab(mr, [page1, page2]))
+        self.assertEqual(code, 1, fact + " / " + msg)
+
+    def test_gitlab_malformed_state_and_notes_is_person_check(self):
+        ws, _, sha = self._repo(remote="https://gitlab.com/acme/shop.git")
+        for bad_mr in ({"state": [], "source_branch": BRANCH, "sha": sha},
+                       {"state": {}, "source_branch": BRANCH, "sha": sha},
+                       {"state": None, "source_branch": BRANCH, "sha": sha},
+                       {"state": 123, "source_branch": BRANCH, "sha": sha}):
+            with self.subTest(bad_mr=bad_mr):
+                code, _, msg = self._run_ship(ws, "Merge request: %s\n" % GL_URL, self._fake_glab(bad_mr, []))
+                self.assertEqual(code, 4, msg)
+                self.assertIn("unexpected answer", msg)
+        good_mr = {"state": "opened", "source_branch": BRANCH, "sha": sha, "web_url": GL_URL}
+        for bad_notes in ([{"id": [], "body": self._review(sha), "system": False}],):
+            with self.subTest(bad_notes=bad_notes):
+                code, _, msg = self._run_ship(ws, "Merge request: %s\n" % GL_URL, self._fake_glab(good_mr, bad_notes))
+                self.assertEqual(code, 0, msg)
+        bad_notes_cli = self._fake_cli("glab", (
+            "import json, sys\n"
+            "if 'notes' in sys.argv[4]:\n"
+            "    print(json.dumps('not-a-list'))\n"
+            "else:\n"
+            "    print(json.dumps(%r))\n" % good_mr
+        ))
+        code, _, msg = self._run_ship(ws, "Merge request: %s\n" % GL_URL, bad_notes_cli)
+        self.assertEqual(code, 4, msg)
+        self.assertIn("unexpected answer", msg)
+
+    def test_gitlab_mr_wrong_repository_and_stale_head(self):
+        ws, _, sha = self._repo(remote="https://gitlab.com/acme/other.git")
+        mr = {"state": "opened", "source_branch": BRANCH, "sha": sha, "web_url": GL_URL}
+        notes = [{"id": 1, "body": self._review(sha), "system": False}]
+        code, _, msg = self._run_ship(ws, "Merge request: %s\n" % GL_URL, self._fake_glab(mr, notes))
+        self.assertEqual(code, 4, msg)
+
+        ws2, _, _ = self._repo(remote="https://gitlab.com/acme/shop.git")
+        mr_stale = {"state": "opened", "source_branch": BRANCH, "sha": OLD_SHA, "web_url": GL_URL}
+        code, _, msg = self._run_ship(ws2, "Merge request: %s\n" % GL_URL, self._fake_glab(mr_stale, notes))
+        self.assertEqual(code, 1, msg)
+
+        mr_bad_url = {"state": "opened", "source_branch": BRANCH, "sha": sha,
+                      "web_url": "https://gitlab.com/acme/evil/-/merge_requests/12"}
+        code, _, msg = self._run_ship(ws2, "Merge request: %s\n" % GL_URL, self._fake_glab(mr_bad_url, notes))
+        self.assertEqual(code, 4, msg)
+
+    def test_stale_pr_head_and_unrelated_repo_rejected(self):
+        ws, _, sha = self._repo(remote="https://github.com/acme/shop.git")
+        stale = {"state": "OPEN", "comments": [{"body": self._review(OLD_SHA)}],
+                 "headRefName": BRANCH, "headRefOid": OLD_SHA, "url": URL}
+        code, _, msg = self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(stale))
+        self.assertEqual(code, 1, msg)
+        self.assertIn("does not match", msg)
+
+        wrong_url = {"state": "OPEN", "comments": [{"body": self._review(sha)}],
+                     "headRefName": BRANCH, "headRefOid": sha, "url": "https://github.com/acme/other/pull/99"}
+        code, _, msg = self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(wrong_url))
+        self.assertEqual(code, 4, msg)
+
+        ws_other, _, sha_other = self._repo(remote="https://github.com/acme/other.git")
+        data_other = {"state": "OPEN", "comments": [{"body": self._review(sha_other)}],
+                      "headRefName": BRANCH, "headRefOid": sha_other, "url": URL}
+        code, _, msg = self._run_ship(ws_other, "Pull request: %s\n" % URL, self._fake_gh(data_other))
+        self.assertEqual(code, 4, msg)
+
+        ws_no_remote, _, sha_none = self._repo(remote=None)
+        data_none = {"state": "OPEN", "comments": [{"body": self._review(sha_none)}],
+                     "headRefName": BRANCH, "headRefOid": sha_none, "url": URL}
+        code, _, msg = self._run_ship(ws_no_remote, "Pull request: %s\n" % URL, self._fake_gh(data_none))
+        self.assertEqual(code, 4, msg)
+
     def test_unknown_host_is_person_check(self):
-        ws, _, _ = self._repo()
-        for url in (
-            "https://bitbucket.org/acme/shop/pull-requests/12",
-            "https://git.example.com/acme/shop/pull/12",
-            "https://unknown.example/acme/shop/-/merge_requests/12",
+        ws, _, sha = self._repo()
+        for ship in (
+            "Review: https://bitbucket.org/acme/shop/pull-requests/12\n",
+            "Review: https://git.example.com/acme/shop/pull/12\n",
+            "Review: https://unknown.example/acme/shop/-/merge_requests/12\n",
+            "Review: https://dev.azure.com/acme/proj/_git/shop/pullrequest/12\n",
+            "Pull request: https://forge.example/acme/shop/reviews/12\n",
+            "See https://evil.github.com/acme/shop/pull/12\n",
+            "See https://github.com.evil.com/acme/shop/pull/12\n",
+            "See https://github.com:8443/acme/shop/pull/12\n",
+            "See http://github.com/acme/shop/pull/12\n",
+            ("See https://unknown.example/acme/shop/pull/12?tab=overview\n\n"
+             "Commit: %s\n\nMatches spec: yes\nReviewed commit: %s\n\nRisky: none\n" % (sha, sha)),
         ):
-            with self.subTest(url=url):
-                code, _, msg = self._run_ship(ws, "Review: %s\n" % url, make_tmp())
+            with self.subTest(ship=ship):
+                code, _, msg = self._run_ship(ws, ship, make_tmp())
                 self.assertEqual(code, 4, msg)
 
     def test_plain_commit_on_default_branch_passes(self):
         ws, _, sha = self._repo(branch="main", commit_on_default=True)
-        ship = "Commit: %s\n\nMatches spec: yes\nCommit %s reviewed.\n\nRisky: none\n" % (sha, sha)
+        ship = "Commit: %s\n\nMatches spec: yes\nReviewed commit: %s\n\nRisky: none\n" % (sha, sha)
         code, fact, msg = self._run_ship(ws, ship)
         self.assertEqual(code, 0, fact + " / " + msg)
 
-    def test_plain_commit_not_on_default_branch_fails(self):
-        ws, _, sha = self._repo(branch=BRANCH, commit_on_default=False)
-        ship = "Commit: %s\n\nMatches spec: yes\nCommit %s reviewed.\n\nRisky: none\n" % (sha, sha)
+    def test_plain_commit_requires_separate_full_reviewed_commit(self):
+        ws, _, sha = self._repo(branch="main", commit_on_default=True)
+        for ship in (
+            "Commit: %s\n\nMatches spec: yes\n\nRisky: none\n" % sha,
+            "Commit: %s\n\nNot reviewed: %s\n\nRisky: none\n" % (sha, sha),
+            "Commit: %s\n\nReviewed commit: %s\n\nRisky: none\n" % (sha, sha[:7]),
+            "Commit: %s\n\nReviewed commit: %s\n\nRisky: none\n" % (sha, OLD_SHA),
+            "Commit: %s\n\nReviewed %s\n\nRisky: none\n" % (sha, sha),
+        ):
+            with self.subTest(ship=ship):
+                code, fact, msg = self._run_ship(ws, ship)
+                self.assertEqual(code, 1, fact + " / " + msg)
+
+    def test_plain_commit_local_only_and_unknown_remote_default(self):
+        ws, root, _ = self._repo(branch="main", commit_on_default=True,
+                                 remote="https://github.com/acme/shop.git", with_origin_head=True)
+        subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "unlanded"], cwd=root, check=True)
+        local_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True,
+                                   text=True).stdout.strip()
+        ship = "Commit: %s\n\nMatches spec: yes\nReviewed commit: %s\n\nRisky: none\n" % (local_sha, local_sha)
         code, fact, msg = self._run_ship(ws, ship)
         self.assertEqual(code, 1, fact + " / " + msg)
         self.assertIn("default branch", msg)
 
-    def test_ship_risky_items_fails(self):
-        ws, _, _ = self._repo()
-        for body in ("Commit: %s\n\nRisky: 5 items\n" % HEAD_SHA,
-                     "Commit: %s\n\nRisky: 2 items\n" % HEAD_SHA,
-                     "Commit: %s\n\nRisky: 1 item\n" % HEAD_SHA):
-            with self.subTest(body=body):
-                data = {"state": "OPEN", "comments": [{"body": body}],
-                        "headRefName": BRANCH, "headRefOid": HEAD_SHA}
+        ws2, _, sha2 = self._repo(branch="main", commit_on_default=True,
+                                  remote="https://github.com/acme/shop.git", with_origin_head=False)
+        ship2 = "Commit: %s\n\nMatches spec: yes\nReviewed commit: %s\n\nRisky: none\n" % (sha2, sha2)
+        code, fact, msg = self._run_ship(ws2, ship2)
+        self.assertEqual(code, 4, fact + " / " + msg)
+
+    def test_plain_commit_not_on_default_branch_fails(self):
+        ws, _, sha = self._repo(branch=BRANCH, commit_on_default=False)
+        ship = "Commit: %s\n\nMatches spec: yes\nReviewed commit: %s\n\nRisky: none\n" % (sha, sha)
+        code, fact, msg = self._run_ship(ws, ship)
+        self.assertEqual(code, 1, fact + " / " + msg)
+        self.assertIn("default branch", msg)
+
+    def test_review_commit_field_and_chronological_order(self):
+        ws, _, sha = self._repo(remote="https://github.com/acme/shop.git")
+        for bad_body in (
+            "Commit: %s\nNot reviewed: %s\n\nRisky: none\n" % (OLD_SHA, sha),
+            "Commit: %s\n\nRisky: none\n" % sha[:7],
+            "Reviewed %s earlier.\n\nRisky: none\n" % sha,
+            "Commit: %s\nCommit: %s\n\nRisky: none\n" % (OLD_SHA, sha),
+            "Matches spec: yes\n\nRisky: none\n",
+            "Commit: %s\n\nRisky: none\n" % OLD_SHA,
+        ):
+            with self.subTest(bad_body=bad_body):
+                data = {"state": "OPEN", "comments": [{"body": bad_body}],
+                        "headRefName": BRANCH, "headRefOid": sha, "url": URL}
                 code, _, msg = self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(data))
                 self.assertEqual(code, 1, msg)
 
-    def test_ship_review_without_commit_sha_fails(self):
-        ws, _, _ = self._repo()
-        data = {"state": "OPEN", "comments": [{"body": "Matches spec: yes\n\nRisky: none\n"}],
-                "headRefName": BRANCH, "headRefOid": HEAD_SHA}
-        code, _, msg = self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(data))
-        self.assertEqual(code, 1, msg)
+        # Clean then risky on same SHA -> fails
+        clean = self._review(sha)
+        risky = self._review(sha, risky="Risky: 2 items")
+        data = {"state": "OPEN", "comments": [{"body": clean}, {"body": risky}],
+                "headRefName": BRANCH, "headRefOid": sha, "url": URL}
+        self.assertEqual(self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(data))[0], 1)
 
-    def test_ship_review_with_wrong_commit_sha_fails(self):
-        ws, _, _ = self._repo()
-        data = {"state": "OPEN", "comments": [{"body": "Commit: %s\n\nRisky: none\n" % OLD_SHA}],
-                "headRefName": BRANCH, "headRefOid": HEAD_SHA}
-        code, _, msg = self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(data))
-        self.assertEqual(code, 1, msg)
+        # Risky then clean on same SHA -> passes
+        data = {"state": "OPEN", "comments": [{"body": risky}, {"body": clean}],
+                "headRefName": BRANCH, "headRefOid": sha, "url": URL}
+        self.assertEqual(self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(data))[0], 0)
+
+        # Out-of-order timestamps: risky is newer chronologically -> fails
+        data = {"state": "OPEN", "comments": [
+            {"body": risky, "createdAt": "2026-12-20T12:00:00Z"},
+            {"body": clean, "createdAt": "2026-12-20T11:00:00Z"},
+        ], "headRefName": BRANCH, "headRefOid": sha, "url": URL}
+        self.assertEqual(self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(data))[0], 1)
+
+        # Clean followed by risky without SHA -> fails
+        data = {"state": "OPEN", "comments": [{"body": clean}, {"body": "Risky: 2 items\n"}],
+                "headRefName": BRANCH, "headRefOid": sha, "url": URL}
+        self.assertEqual(self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(data))[0], 1)
+
+        # Clean followed by clean on old SHA -> fails
+        data = {"state": "OPEN", "comments": [{"body": clean}, {"body": self._review(OLD_SHA)}],
+                "headRefName": BRANCH, "headRefOid": sha, "url": URL}
+        self.assertEqual(self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(data))[0], 1)
+
+    def test_ship_risky_items_fails(self):
+        ws, _, sha = self._repo(remote="https://github.com/acme/shop.git")
+        for body in ("Commit: %s\n\nRisky: 5 items\n" % sha,
+                     "Commit: %s\n\nRisky: 2 items\n" % sha,
+                     "Commit: %s\n\nRisky: 1 item\n" % sha):
+            with self.subTest(body=body):
+                data = {"state": "OPEN", "comments": [{"body": body}],
+                        "headRefName": BRANCH, "headRefOid": sha, "url": URL}
+                code, _, msg = self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(data))
+                self.assertEqual(code, 1, msg)
 
     def test_ship_without_head_sha_is_person_check(self):
-        ws, _, _ = self._repo()
-        data = {"state": "OPEN", "comments": [{"body": SHA_REVIEW}], "headRefName": BRANCH}
+        ws, _, sha = self._repo(remote="https://github.com/acme/shop.git")
+        data = {"state": "OPEN", "comments": [{"body": self._review(sha)}],
+                "headRefName": BRANCH, "url": URL}
         code, _, msg = self._run_ship(ws, "Pull request: %s\n" % URL, self._fake_gh(data))
         self.assertEqual(code, 4, msg)
 
