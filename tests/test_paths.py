@@ -184,7 +184,9 @@ class ConfigTest(TmpCase):
             cfg, problem = paths.read_config(self.ws)
             self.assertIsNone(problem)
             self.assertEqual(cfg["owner_proxy"], valid)
-        for invalid in ("owner", "Owner", "", "  ", 42):
+        for invalid in ("owner", "Owner", "the owner", "The Owner", "the-owner", "the_owner",
+                        "THE_OWNER", "the.owner", "human", "self", "bot|fake",
+                        "bot | 2026-01-01 | fake", "a b", "\nbot", "", "  ", 42):
             _write(self.file, json.dumps({"owner_proxy": invalid}))
             _, problem = paths.read_config(self.ws)
             self.assertIsNotNone(problem, repr(invalid))

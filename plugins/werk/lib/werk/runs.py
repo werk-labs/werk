@@ -15,6 +15,9 @@ CHECK_FILE = "check.md"
 VERDICTS_FILE = os.path.join("_meta", "verdicts.json")
 VERDICTS_DIR = os.path.join("_meta", "verdicts")
 _SAFE_VERDICT_RUN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+MAX_VERDICT_RUN_LEN = 200
+_VERDICT_KEY_UNNAMED_RE = re.compile(r"^stages/([^/]+)/output/check\.md$")
+_VERDICT_KEY_RUN_RE = re.compile(r"^stages/([^/]+)/output/([^/]+)/check\.md$")
 FAIL_PREFIX = "fail: "
 NOT_WORK = (CHECK_FILE, ".gitkeep")
 NOT_WORK_ANYWHERE = (".DS_Store",)
@@ -160,16 +163,36 @@ def verdict_digest(path):
         return None
 
 
+def _verdict_filename(run):
+    # type: (str) -> str
+    """Safe filename for one run's digest JSON inside _meta/verdicts/."""
+    if run == UNNAMED:
+        return ".unnamed.json"
+    if _SAFE_VERDICT_RUN.fullmatch(run) and len(run) <= MAX_VERDICT_RUN_LEN:
+        return run + ".json"
+    return ".run-" + hashlib.sha256(run.encode("utf-8")).hexdigest()[:16] + ".json"
+
+
+def _key_run(key):
+    # type: (str) -> Optional[tuple]
+    """(stage, run) for a valid verdict key, or None."""
+    match = _VERDICT_KEY_RUN_RE.fullmatch(key)
+    if match:
+        stage, run = match.group(1), match.group(2)
+        if not is_stage_name(stage) or run in (".", ".."):
+            return None
+        return stage, run
+    match = _VERDICT_KEY_UNNAMED_RE.fullmatch(key)
+    if match:
+        stage = match.group(1)
+        return (stage, UNNAMED) if is_stage_name(stage) else None
+    return None
+
+
 def verdict_file(ws, run):
     # type: (str, str) -> str
     """Path to the per-run digest file in _meta/verdicts/."""
-    if run == UNNAMED:
-        name = ".unnamed.json"
-    elif _SAFE_VERDICT_RUN.fullmatch(run):
-        name = run + ".json"
-    else:
-        name = ".run-" + hashlib.sha256(run.encode("utf-8")).hexdigest()[:16] + ".json"
-    return os.path.join(ws, VERDICTS_DIR, name)
+    return os.path.join(ws, VERDICTS_DIR, _verdict_filename(run))
 
 
 def _read_verdict_file(path):
@@ -191,37 +214,67 @@ def _read_verdict_file(path):
     return data, None
 
 
+def read_verdicts_detail(ws):
+    # type: (str) -> tuple
+    """(dict or None, problem or None, offending_rel_path or None).
+
+    Reads legacy _meta/verdicts.json and per-run _meta/verdicts/*.json. Per-run entries
+    must belong to their containing file and may not conflict with another per-run file.
+    Per-run entries override legacy entries for the same key.
+    """
+    merged = {}
+    found_any = False
+    legacy_rel = "_meta/verdicts.json"
+    legacy_path = os.path.join(ws, VERDICTS_FILE)
+    if os.path.lexists(legacy_path):
+        found_any = True
+        legacy, problem = _read_verdict_file(legacy_path)
+        if problem is not None:
+            return None, problem, legacy_rel
+        merged.update(legacy)
+    vdir_rel = "_meta/verdicts"
+    vdir = os.path.join(ws, VERDICTS_DIR)
+    if os.path.lexists(vdir):
+        if not os.path.isdir(vdir):
+            return None, "is not a directory", vdir_rel
+        try:
+            names = sorted(name for name in os.listdir(vdir) if name.endswith(".json"))
+        except OSError as error:
+            return None, type(error).__name__, vdir_rel
+        seen_per_run = set()
+        for name in names:
+            found_any = True
+            file_rel = "_meta/verdicts/" + name
+            data, problem = _read_verdict_file(os.path.join(vdir, name))
+            if problem is not None:
+                return None, problem, file_rel
+            for key in data:
+                parsed = _key_run(key)
+                if parsed is None:
+                    return None, "invalid verdict key %s" % key, file_rel
+                _, key_run = parsed
+                if _verdict_filename(key_run) != name:
+                    return None, "entry for run %r does not belong in this file" % (key_run,), file_rel
+                if key in seen_per_run:
+                    return None, "duplicate entry for %s" % key, file_rel
+                seen_per_run.add(key)
+            merged.update(data)
+    if not found_any:
+        return None, None, None
+    return merged, None, None
+
+
 def read_verdicts(ws):
     # type: (str) -> tuple
     """(dict or None, problem or None) from legacy _meta/verdicts.json and _meta/verdicts/*.json.
 
     Per-run entries override legacy entries for the same key. Returns (None, None) when neither exists.
     """
-    merged = {}
-    found_any = False
-    legacy_path = os.path.join(ws, VERDICTS_FILE)
-    if os.path.lexists(legacy_path):
-        found_any = True
-        legacy, problem = _read_verdict_file(legacy_path)
-        if problem is not None:
+    merged, problem, bad_path = read_verdicts_detail(ws)
+    if problem is not None:
+        if bad_path == "_meta/verdicts.json":
             return None, problem
-        merged.update(legacy)
-    vdir = os.path.join(ws, VERDICTS_DIR)
-    if os.path.lexists(vdir):
-        if not os.path.isdir(vdir):
-            return None, "_meta/verdicts is not a directory"
-        try:
-            names = sorted(name for name in os.listdir(vdir) if name.endswith(".json"))
-        except OSError as error:
-            return None, "_meta/verdicts: %s" % type(error).__name__
-        for name in names:
-            found_any = True
-            data, problem = _read_verdict_file(os.path.join(vdir, name))
-            if problem is not None:
-                return None, "%s: %s" % (name, problem)
-            merged.update(data)
-    if not found_any:
-        return None, None
+        return None, "%s: %s" % (bad_path, problem)
     return merged, None
 
 
@@ -284,19 +337,28 @@ def verdict_tampered(ws, stage, run, digests=None, config=None):
     return actual != expected
 
 
-def tampered_verdicts(ws, config=None):
+def tampered_verdicts_detail(ws, config=None):
     # type: (str, Optional[dict]) -> tuple
-    """([(stage, run), ...], problem or None) for every check.md that fails digest verification."""
+    """([(stage, run), ...], problem or None, offending_rel_path or None)."""
     config = paths.load_config(ws) if config is None else config
-    digests, problem = read_verdicts(ws)
+    digests, problem, bad_path = read_verdicts_detail(ws)
     if problem is not None:
-        return [], problem
+        return [], problem, bad_path
     found = []
     for run in runs(ws, config):
         for stage in stages(ws):
             if verdict(ws, stage, run) not in (None, "bad") and verdict_tampered(ws, stage, run, digests, config):
                 found.append((stage, run))
-    return found, None
+    return found, None, None
+
+
+def tampered_verdicts(ws, config=None):
+    # type: (str, Optional[dict]) -> tuple
+    """([(stage, run), ...], problem or None) for every check.md that fails digest verification."""
+    found, problem, bad_path = tampered_verdicts_detail(ws, config)
+    if problem is not None and bad_path != "_meta/verdicts.json":
+        return found, "%s: %s" % (bad_path, problem)
+    return found, problem
 
 
 def current_stage(ws, run):

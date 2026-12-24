@@ -1,5 +1,6 @@
 """ws check: the only writer of a verdict file (check.md), from check scripts or the owner's words."""
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -29,14 +30,21 @@ LEARN = ("Reopened %s. Next: make the correction and pass the check again; "
          "then offer /werk:learn in one line so the lesson is kept.\n")
 
 
+_FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_SHIP_COMMIT_LINE = re.compile(
+    r"^[ \t]*(?:[-*][ \t]+)?commit:[ \t]*`?([0-9a-fA-F]{7,40})`?[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
 def _detect_agent():
     # type: () -> tuple
     """(env_var, agent_name) if inside an agent shell, else (None, None)."""
     for var, default_name in AGENT_ENV_VARS:
         value = os.environ.get(var, "").strip()
         if value and value.lower() not in ("0", "false"):
-            if var == "AI_AGENT" and value.lower() not in ("1", "true", "owner"):
-                return var, paths.one_line(value)
+            if var == "AI_AGENT" and paths.is_valid_proxy_name(value):
+                return var, value
             return var, default_name
     return None, None
 
@@ -57,8 +65,91 @@ def _actor_for_mode(config, mode):
                'or set "owner_proxy" in _meta/workspace.json')
         return None, paths.fail("Refused to act as owner", why, nxt)
     if isinstance(proxy, str):
-        return proxy.strip(), None
+        if not paths.is_valid_proxy_name(proxy):
+            return None, paths.fail(
+                "Refused to act as owner",
+                '"owner_proxy" in _meta/workspace.json is not a valid agent name',
+                'set "owner_proxy" in _meta/workspace.json to false, true, or a valid agent name (not "owner")',
+            )
+        return proxy, None
     return agent_name or "agent", None
+
+
+def _is_software_review_stage(config, stage):
+    # type: (dict, str) -> bool
+    if config.get("kit") != "software":
+        return False
+    try:
+        review_stage = kitfile.load("software").get("review_stage", "05_ship")
+    except (paths.KitError, OSError):
+        review_stage = "05_ship"
+    return stage == review_stage
+
+
+def _git_rev_parse(folder, rev):
+    # type: (str, str) -> object
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--verify", rev],
+            cwd=folder, capture_output=True, text=True, errors="replace", timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    sha = result.stdout.strip().lower()
+    return sha if _FULL_SHA_RE.match(sha) else None
+
+
+def _check_shipping_commit_binding(ws, folder, stage, run, words):
+    # type: (str, str, str, str, str) -> object
+    """Return a refusal message when words do not bind to the full shipping SHA, else None."""
+    root = paths.session_root(ws)
+    head_sha = _git_rev_parse(root, "HEAD")
+    ship_sha = None
+    ship_path = os.path.join(folder, "ship.md")
+    if os.path.isfile(ship_path):
+        try:
+            with open(ship_path, encoding="utf-8", errors="replace") as handle:
+                content = handle.read()
+        except OSError:
+            content = ""
+        found = [m.group(1).lower() for m in _SHIP_COMMIT_LINE.finditer(content)]
+        if len(set(found)) > 1:
+            return paths.fail(
+                "Refused to pass %s" % stage,
+                "ship.md names conflicting commits",
+                "keep one Commit line in ship.md, then approve its full SHA",
+            )
+        if found:
+            ship_sha = _git_rev_parse(root, found[0] + "^{commit}")
+            if ship_sha is None:
+                return paths.fail(
+                    "Refused to pass %s" % stage,
+                    "ship.md commit %s was not found in git" % found[0],
+                    "update ship.md to the shipping commit SHA",
+                )
+    if head_sha is not None and ship_sha is not None and head_sha != ship_sha:
+        return paths.fail(
+            "Refused to pass %s" % stage,
+            "ship.md commit %s does not match HEAD %s" % (ship_sha[:7], head_sha[:7]),
+            "update ship.md or check out the shipping commit before approving",
+        )
+    shipping_sha = head_sha or ship_sha
+    if shipping_sha is None:
+        return paths.fail(
+            "Refused to pass %s" % stage,
+            "cannot determine the shipping commit SHA",
+            "run inside the git repository with a commit before passing %s" % stage,
+        )
+    token_re = re.compile(r"(?<![0-9a-fA-F])" + re.escape(shipping_sha) + r"(?![0-9a-fA-F])", re.IGNORECASE)
+    if not token_re.search(words):
+        return paths.fail(
+            "Refused to pass %s" % stage,
+            "approval words must include the full 40-character shipping SHA (%s)" % shipping_sha[:7],
+            _command(stage, run, "--pass", '"<reason> %s"' % shipping_sha),
+        )
+    return None
 
 
 def scripts_for(ws, stage):
@@ -170,12 +261,14 @@ def _write(folder, text):
 
 def _tamper_finding(ws, config, stage, run, mode):
     # type: (str, dict, str, str, object) -> object
-    """A [stops work] message when _meta/verdicts.json is unusable or a verdict fails digest
+    """A [stops work] message when a digest file is unusable or a verdict fails digest
     verification, or None. Owner --pass/--fail/--skip may repair the targeted stage and run."""
-    tampered, problem = runs.tampered_verdicts(ws, config)
+    tampered, problem, bad_path = runs.tampered_verdicts_detail(ws, config)
     if problem is not None:
-        return ("[stops work] _meta/verdicts.json is not usable (%s). "
-                "Fix: remove _meta/verdicts.json and record each verdict again with ws check" % problem)
+        shown = paths.one_line(bad_path)
+        return ("[stops work] %s is not usable (%s). "
+                "Fix: remove %s and record each verdict again with ws check"
+                % (shown, problem, shlex.quote(bad_path)))
     for bad_stage, bad_run in tampered:
         if mode in ("pass", "fail", "skip") and bad_stage == stage and bad_run == run:
             continue
@@ -283,6 +376,19 @@ def run(ws, stage_arg, run_arg, mode, words, today):
         return _refuse("This stage has passed", "a passed stage is locked",
                        _command(stage, run, "--reopen", WORDS))
     folder = runs.run_folder(ws, stage, run)
+    if mode in ("pass", "skip") and _is_software_review_stage(config, stage):
+        if actor != "owner":
+            sys.stderr.write(paths.fail(
+                "Refused to %s %s" % (mode, stage),
+                "an owner proxy cannot bypass %s; the owner must approve in their own terminal" % stage,
+                "ask the owner to run %s in their terminal" % _command(stage, run, "--" + mode, WORDS),
+            ) + "\n")
+            return 2
+        if mode == "pass":
+            binding_refusal = _check_shipping_commit_binding(ws, folder, stage, run, words)
+            if binding_refusal is not None:
+                sys.stderr.write(binding_refusal + "\n")
+                return 2
     # An invalid or tampered verdict is not a pass: the owner's flag may record it again even with
     # no other file. A script check still needs work to check.
     rewrite = mode is not None and (runs.verdict(ws, stage, run) == "bad" or tampered)

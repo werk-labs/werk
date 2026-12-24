@@ -391,6 +391,64 @@ class VerdictDigestPerRunTest(TmpCase):
         with open(legacy_path, encoding="utf-8") as handle:
             self.assertEqual(handle.read(), legacy_content)
 
+    def test_per_run_file_rejects_foreign_run_entry(self):
+        import json
+
+        ws, _, _ = make_workspace("root")
+        vdir = os.path.join(ws, "_meta", "verdicts")
+        os.makedirs(vdir, exist_ok=True)
+        with open(os.path.join(vdir, "beta.json"), "w", encoding="utf-8") as handle:
+            json.dump({"stages/01_spec/output/alpha/check.md": "deadbeef"}, handle)
+        digests, problem = runs.read_verdicts(ws)
+        self.assertIsNone(digests)
+        self.assertIsNotNone(problem)
+        self.assertIn("beta.json", problem)
+
+    def test_per_run_file_rejects_invalid_key_shape(self):
+        import json
+
+        ws, _, _ = make_workspace("root")
+        vdir = os.path.join(ws, "_meta", "verdicts")
+        os.makedirs(vdir, exist_ok=True)
+        with open(os.path.join(vdir, "beta.json"), "w", encoding="utf-8") as handle:
+            json.dump({"not-a-verdict-key": "deadbeef"}, handle)
+        digests, problem = runs.read_verdicts(ws)
+        self.assertIsNone(digests)
+        self.assertIsNotNone(problem)
+        self.assertIn("beta.json", problem)
+
+    def test_per_run_file_rejects_conflicting_duplicate_entry(self):
+        import json
+
+        ws, _, _ = make_workspace("root")
+        long_run = "a" * 251
+        vdir = os.path.join(ws, "_meta", "verdicts")
+        os.makedirs(vdir, exist_ok=True)
+        key = "stages/01_spec/output/%s/check.md" % long_run
+        expected = os.path.basename(runs.verdict_file(ws, long_run))
+        with open(os.path.join(vdir, expected), "w", encoding="utf-8") as handle:
+            json.dump({key: "1111"}, handle)
+        with open(os.path.join(vdir, "alpha.json"), "w", encoding="utf-8") as handle:
+            json.dump({key: "2222"}, handle)
+        digests, problem = runs.read_verdicts(ws)
+        self.assertIsNone(digests)
+        self.assertIsNotNone(problem)
+
+    def test_long_valid_run_name_uses_hashed_verdict_file(self):
+        ws, _, _ = make_workspace("root")
+        long_run = "a" * 251
+        path = runs.verdict_file(ws, long_run)
+        self.assertLessEqual(len(os.path.basename(path)), 255)
+        self.assertTrue(os.path.basename(path).startswith(".run-"))
+        self.assertTrue(os.path.basename(path).endswith(".json"))
+        _add_run(ws, long_run)
+        _check(ws, "01_spec", long_run, "pass\n")
+        digest = runs.verdict_digest(os.path.join(runs.run_folder(ws, "01_spec", long_run), runs.CHECK_FILE))
+        runs.write_verdict_digest(ws, "01_spec", long_run, digest)
+        digests, problem = runs.read_verdicts(ws)
+        self.assertIsNone(problem)
+        self.assertEqual(digests["stages/01_spec/output/%s/check.md" % long_run], digest)
+
 
 if __name__ == "__main__":
     unittest.main()

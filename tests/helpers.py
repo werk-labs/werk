@@ -42,6 +42,30 @@ _AGENT_VARS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX",
                "GROK_BUILD", "CURSOR_AGENT", "AI_AGENT")
 
 
+def _run_ws_simulated_tty(args, cwd, env=None):
+    """Run ws in a subprocess with sys.stdin.isatty() returning True and no agent env vars."""
+    clean = {k: v for k, v in os.environ.items() if k not in _AGENT_VARS}
+    if env:
+        clean.update(env)
+    lib_dir = os.path.join(PLUGIN, "lib")
+    ws_bin = os.path.join(PLUGIN, "bin", "ws")
+    wrapper = (
+        "import io, sys\n"
+        "sys.path.insert(0, %r)\n"
+        "class _TTY(io.StringIO):\n"
+        "    def isatty(self):\n"
+        "        return True\n"
+        "sys.stdin = _TTY('')\n"
+        "from werk.cli import main\n"
+        "sys.exit(main([%r] + sys.argv[1:]))\n"
+        % (lib_dir, ws_bin)
+    )
+    return subprocess.run(
+        [sys.executable, "-I", "-B", "-c", wrapper] + list(args),
+        cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=clean,
+    )
+
+
 def run_ws_as_owner(args, cwd, env=None):
     """Run ws with a real tty on stdin and no agent env vars, as the owner at a terminal."""
     clean = {k: v for k, v in os.environ.items() if k not in _AGENT_VARS}
@@ -49,10 +73,7 @@ def run_ws_as_owner(args, cwd, env=None):
         clean.update(env)
     cmd = [sys.executable, "-I", "-B", os.path.join(PLUGIN, "bin", "ws")] + list(args)
     if os.name == "nt":
-        return subprocess.run(
-            cmd, cwd=cwd, input="", capture_output=True,
-            text=True, encoding="utf-8", errors="replace", env=clean,
-        )
+        return _run_ws_simulated_tty(args, cwd, env=env)
     import pty
     master, slave = pty.openpty()
     try:

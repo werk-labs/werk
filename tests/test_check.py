@@ -774,6 +774,109 @@ class OwnerGuardAndProxyTest(TmpCase):
         line2 = read(os.path.join(self.run_dir, "check.md")).splitlines()[1]
         self.assertEqual(line2, 'ci-bot | 2026-12-13 | "fix it"')
 
+    def test_owner_proxy_rejects_impersonation_and_pipe_injection(self):
+        for bad in ("the owner", "owner", "the-owner", "bot|fake", "bot | 2026-01-01 | x"):
+            with self.subTest(bad=bad):
+                actor, refusal = check._actor_for_mode({"owner_proxy": bad}, "skip")
+                self.assertIsNone(actor, repr(bad))
+                self.assertIsNotNone(refusal, repr(bad))
+
+    def test_ai_agent_env_sanitizes_impersonation_and_pipe(self):
+        self._set_proxy(True)
+        for bad in ("the owner", "the-owner", "bot|2026-01-01|fake", "a b", "human"):
+            with self.subTest(bad=bad):
+                check_file = os.path.join(self.run_dir, "check.md")
+                if os.path.exists(check_file):
+                    os.chmod(check_file, 0o644)
+                    os.remove(check_file)
+                code, _, err = self._call("skip", words="ok", isatty=False, env={"AI_AGENT": bad})
+                self.assertEqual(code, 0, err)
+                line2 = read(check_file).splitlines()[1]
+                self.assertEqual(line2, 'skipped by agent | 2026-12-13 | "ok"')
+
+    def test_corrupted_per_run_verdict_file_targets_that_file(self):
+        put(os.path.join(self.ws, "_meta", "verdicts.json"), "{}\n")
+        put(os.path.join(self.ws, "_meta", "verdicts", "beta.json"), "{not json")
+        code, _, err = self._call("pass", words="good", isatty=True)
+        self.assertEqual(code, 2)
+        self.assertIn("_meta/verdicts/beta.json is not usable", err)
+        self.assertIn("Fix: remove _meta/verdicts/beta.json", err)
+        self.assertNotIn("remove _meta/verdicts.json", err)
+
+    def test_ship_owner_pass_requires_full_shipping_sha_and_no_proxy(self):
+        ws, root, _ = make_workspace("nested", stages=("01_spec", "05_ship"))
+        cfg_path = os.path.join(ws, "_meta", "workspace.json")
+        cfg = json.loads(read(cfg_path))
+        cfg["kit"] = "software"
+        put(cfg_path, json.dumps(cfg, indent=2) + "\n")
+        subprocess.run(["git", "commit", "--allow-empty", "-q", "-m", "old"], cwd=root, check=True)
+        other_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True,
+                                   text=True).stdout.strip()
+        subprocess.run(["git", "commit", "--allow-empty", "-q", "-m", "ship"], cwd=root, check=True)
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True,
+                             text=True).stdout.strip()
+        ship_dir = os.path.join(ws, "stages", "05_ship", "output", "alpha")
+        os.makedirs(os.path.join(ws, "stages", "01_spec", "output", "alpha"), exist_ok=True)
+        put(os.path.join(ship_dir, "ship.md"), "Commit: %s\n" % sha)
+
+        def call_ship(mode, words, isatty=True, env=None):
+            fake_stdin = mock.Mock()
+            fake_stdin.isatty.return_value = isatty
+            clean = {k: v for k, v in os.environ.items()
+                     if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX",
+                                  "CODEX_THREAD_ID", "CODEX_CI", "ANTIGRAVITY_AGENT",
+                                  "GROK_BUILD", "CURSOR_AGENT", "AI_AGENT")}
+            if env:
+                clean.update(env)
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, clean, clear=True), \
+                    mock.patch.object(check.sys, "stdin", fake_stdin), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                return check.run(ws, "05_ship", "alpha", mode, words, DAY), out.getvalue(), err.getvalue()
+
+        code, _, err = call_ship("pass", "ok")
+        self.assertEqual(code, 2, err)
+        self.assertIn(sha[:7], err)
+        code, _, err = call_ship("pass", "approved " + sha[:7])
+        self.assertEqual(code, 2, err)
+        self.assertFalse(os.path.exists(os.path.join(ship_dir, "check.md")))
+
+        # Enabled proxy must not bypass 05_ship with --pass or --skip even with full SHA
+        cfg["owner_proxy"] = "ci-bot"
+        put(cfg_path, json.dumps(cfg, indent=2) + "\n")
+        for mode in ("pass", "skip"):
+            code, _, err = call_ship(mode, "approved " + sha, isatty=False, env={"CLAUDECODE": "1"})
+            self.assertEqual(code, 2, err)
+            self.assertFalse(os.path.exists(os.path.join(ship_dir, "check.md")))
+
+        # Mismatched Commit: in ship.md vs HEAD is refused
+        cfg["owner_proxy"] = False
+        put(cfg_path, json.dumps(cfg, indent=2) + "\n")
+        put(os.path.join(ship_dir, "ship.md"), "Commit: %s\n" % other_sha)
+        code, _, err = call_ship("pass", "approved " + sha)
+        self.assertEqual(code, 2, err)
+        self.assertIn("does not match", err)
+
+        # Matching full SHA with real owner passes
+        put(os.path.join(ship_dir, "ship.md"), "Commit: %s\n" % sha)
+        code, _, err = call_ship("pass", "approved risky item for " + sha)
+        self.assertEqual(code, 0, err)
+        self.assertIn(sha, read(os.path.join(ship_dir, "check.md")))
+
+    def test_run_ws_as_owner_windows_simulated_tty(self):
+        from helpers import _run_ws_simulated_tty
+
+        r = _run_ws_simulated_tty(["check", "01_spec", "alpha", "--pass", "win owner"], cwd=self.ws)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(read(os.path.join(self.run_dir, "check.md")).startswith("pass\nowner | "))
+        check_file = os.path.join(self.run_dir, "check.md")
+        os.chmod(check_file, 0o644)
+        os.remove(check_file)
+        r = _run_ws_simulated_tty(["check", "01_spec", "alpha", "--pass", "win agent"], cwd=self.ws,
+                                  env={"CLAUDECODE": "1"})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse(os.path.exists(check_file))
+
 
 if __name__ == "__main__":
     unittest.main()

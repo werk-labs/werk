@@ -39,14 +39,24 @@ PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(_
 KITS_DIR = os.path.join(PLUGIN_ROOT, "kits")
 
 
+PROXY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+RESERVED_PROXY_NAMES = frozenset(("owner", "the-owner", "the_owner", "the.owner", "human", "self", "user"))
+
+
+def is_valid_proxy_name(value):
+    # type: (object) -> bool
+    """True when value is a safe, non-reserved agent proxy identifier."""
+    if not isinstance(value, str):
+        return False
+    return (PROXY_NAME_RE.fullmatch(value) is not None
+            and value.lower() not in RESERVED_PROXY_NAMES)
+
+
 def _valid_owner_proxy(value):
     # type: (object) -> bool
     if isinstance(value, bool):
         return True
-    if not isinstance(value, str):
-        return False
-    name = value.strip()
-    return bool(name) and name.lower() != "owner" and one_line(value) == value
+    return is_valid_proxy_name(value)
 
 
 KIT_RE = r"[a-z0-9-]+"
@@ -59,7 +69,8 @@ CONFIG_RULES = (
     ("run_folders", lambda v: isinstance(v, bool), "true or false"),
     ("protected", lambda v: isinstance(v, list) and all(is_relative_path(e) for e in v),
      "a list of folder names, or []"),
-    ("owner_proxy", _valid_owner_proxy, 'false, true, or an agent name (not "owner")'),
+    ("owner_proxy", _valid_owner_proxy,
+     'false, true, or an agent name (letters, digits, dot, dash, underscore; not "owner")'),
     ("merge", lambda v: isinstance(v, str) and v in MERGE_POLICIES, '"owner" or "agent-after-green"'),
 )
 

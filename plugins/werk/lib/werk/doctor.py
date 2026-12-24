@@ -141,11 +141,12 @@ def _links(ws, config):
 def _verdicts(ws, config=None):
     problems = []
     config = paths.load_config(ws) if config is None else config
-    digests, problem = runs.read_verdicts(ws)
+    digests, problem, bad_path = runs.read_verdicts_detail(ws)
     if problem is not None:
+        shown = paths.one_line(bad_path)
         problems.append((STOPS, _fix(
-            "_meta/verdicts.json is not usable (%s)" % problem,
-            "remove _meta/verdicts.json and record each verdict again with ws check")))
+            "%s is not usable (%s)" % (shown, problem),
+            "remove %s and record each verdict again with ws check" % shlex.quote(bad_path))))
     for run in runs.runs(ws, config):
         for stage in runs.stages(ws):
             found = runs.verdict(ws, stage, run)

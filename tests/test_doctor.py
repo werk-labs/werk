@@ -735,5 +735,15 @@ class DoctorTest(TmpCase):
     def test_corrupted_verdicts_json_stops_work(self):
         ws, _ = fresh("root")
         put(os.path.join(ws, "_meta", "verdicts.json"), "{not json")
-        self.has(ws, "stops work", "_meta/verdicts.json is not usable")
+        text = self.has(ws, "stops work", "_meta/verdicts.json is not usable")
+        self.assertIn("Fix: remove _meta/verdicts.json", text)
+        self.assertEqual(self.doctor(ws).returncode, 1)
+
+    def test_corrupted_per_run_verdict_file_targets_that_file(self):
+        ws, _ = fresh("root")
+        put(os.path.join(ws, "_meta", "verdicts.json"), "{}\n")
+        put(os.path.join(ws, "_meta", "verdicts", "beta.json"), "{not json")
+        text = self.has(ws, "stops work", "_meta/verdicts/beta.json is not usable")
+        self.assertIn("Fix: remove _meta/verdicts/beta.json", text)
+        self.assertNotIn("remove _meta/verdicts.json", text)
         self.assertEqual(self.doctor(ws).returncode, 1)
