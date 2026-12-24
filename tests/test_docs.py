@@ -684,9 +684,9 @@ class DocsTest(unittest.TestCase):
 
     def software_review_is_owner_sign_off_or_a_script_pass(self, section):
         # 05_ship can pass by itself: the script has a pass path, and the kit page and the review page both say so
-        self.assertIn("pull request %s, review comment found", code_constants())
+        self.assertIn("pull request open, review comment found", code_constants())
         for text in (section, Page("kits/software.md").section("## Stages")):
-            self.assertIn("open or merged", text)
+            self.assertIn("still open", text)
             self.assertIn("review comment", text)
         self.assertIn("can pass by itself", section)
         self.assertIn("When `gh` cannot read it, the verdict is yours", section)

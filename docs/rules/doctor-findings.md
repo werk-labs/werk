@@ -85,10 +85,10 @@ A `check.md` was not written by `ws check`. Record the verdict again. The Fix al
 A `check.md` was changed or forged outside `ws check`. Record the verdict again. The Fix also offers `--fail`.
 
 ```text
-[stops work] _meta/verdicts.json is not usable (<error>). Fix: remove _meta/verdicts.json and record each verdict again with ws check
+[stops work] <file> is not usable (<error>). Fix: remove <file> and record each verdict it held again with ws check
 ```
 
-The digest file cannot be read or holds bad JSON. Remove it and record each verdict again.
+The digest file of a run, or the older `_meta/verdicts.json`, cannot be read or holds bad JSON. Remove it and record its verdicts again.
 
 ```text
 [stops work] "run_word" is <value>. Why: <why>. Fix: fix kits/<kit>/kit.json

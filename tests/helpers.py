@@ -1,3 +1,4 @@
+import contextlib
 import importlib.util
 import json
 import os
@@ -18,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 PLUGIN = os.path.join(ROOT, "plugins", "werk")
 sys.path.insert(0, os.path.join(PLUGIN, "lib"))
 
-from werk import guard, kitfile, runs  # noqa: E402 (the path above finds them)
+from werk import check, guard, kitfile, runs  # noqa: E402 (the path above finds them)
 
 _made = []
 
@@ -35,6 +36,24 @@ def run_ws(args, cwd, stdin="", env=None):
         errors="replace",
         env=None if env is None else dict(os.environ, **env),
     )
+
+
+@contextlib.contextmanager
+def as_owner(isatty=True, **env):
+    """This process as the owner at a terminal: a stdin that is one, and no agent variable but env."""
+    clean = {name: value for name, value in os.environ.items() if name not in check.AGENT_VARS}
+    with mock.patch.dict(os.environ, dict(clean, **env), clear=True), \
+            mock.patch.object(sys, "stdin", mock.Mock(isatty=lambda: isatty)):
+        yield
+
+
+def run_ws_as_owner(args, cwd, env=None):
+    """run_ws as the owner at a terminal."""
+    code = ("import sys; sys.path.insert(0, %r); sys.stdin.isatty = lambda: True; from werk.cli import main; "
+            "sys.exit(main([%r] + sys.argv[1:]))" % (os.path.join(PLUGIN, "lib"), os.path.join(PLUGIN, "bin", "ws")))
+    clean = {name: value for name, value in os.environ.items() if name not in check.AGENT_VARS}
+    return subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-c", code] + list(args), cwd=cwd, input="", capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", env=dict(clean, **(env or {})))
 
 
 def safe_rmtree(path):
@@ -849,7 +868,10 @@ class MediaKitTests:
                     with open(os.path.join(ws, "NOW.md"), encoding="utf-8") as handle:
                         self.assertIn("review %s/sample: open %s" % (self.REVIEW, self.kit()["review_artifact"]),
                                       handle.read())
-                self.ok(self.check(ws, path, self.REVIEW, "--pass", "these shots"))
+                self.ok(self.owner_check(ws, path, self.REVIEW, "--pass", "these shots"))
+
+    def owner_check(self, ws, path, stage, *more):
+        return run_ws_as_owner(["check", stage, "sample"] + list(more), cwd=ws, env={"PATH": path})
 
     def good_run(self, layout):
         ws, path = self.with_sample(layout, "good")

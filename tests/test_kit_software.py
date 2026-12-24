@@ -3,13 +3,14 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import unittest
 from unittest import mock
 
-from helpers import LAYOUTS, PLUGIN, TmpCase, make_tmp, run_ws
+from helpers import LAYOUTS, PLUGIN, TmpCase, make_tmp, run_ws, run_ws_as_owner
 
 from werk import guard, kitfile, paths, plan, runs, scaffold
 
@@ -93,16 +94,13 @@ class SoftwareKitDataTest(unittest.TestCase):
         self.assertIn('gh pr comment "<pull request link>" --body-file', text)
         self.assertNotIn("<number>", text)
         self.assertIn("`_shared/review.md`", text)
-        last = "Commit `ship.md` and the verdict, push them, then the owner merges the pull request."
         without_list = text[without:text.index("With gh")]
-        with_list = text[text.index("With gh"):text.index("## Outputs")]
+        with_list = text[text.index("With gh"):text.index("Without a pull request:")]
         for steps in (without_list, with_list):
-            self.assertEqual(steps.strip().splitlines()[-1].split(". ", 1)[1], last)
             gate = steps.index("only when the first line of `check.md` is `pass`")
             self.assertLess(steps.index("ws check 05_ship <run>"), gate)
             self.assertLess(gate, steps.index("On `fail: <why>`, fix what it names"))
-            self.assertLess(steps.index("On `fail: <why>`"), steps.index(last))
-        self.assertLess(without_list.index("/werk:review"), without_list.index(last))
+        self.assertIn("/werk:review", without_list)
         self.assertIn("base branch", without_list)
 
     def test_review_files_stay_in_the_workspace(self):
@@ -147,6 +145,9 @@ class SoftwareKitDataTest(unittest.TestCase):
             self.assertIn("## " + heading, text)
         self.assertIn("Risky: none", text)
         self.assertIn("Risky: <N> items", text)
+        self.assertIn("`Reviewed commit: <full SHA>`", text)
+        self.assertIn("`Reviewed base: <base branch> <merge base SHA>`", text)
+        self.assertIn("`git merge-base FETCH_HEAD HEAD`", text)
         self.assertIn('gh pr comment "<pull request link>" --body-file "<workspace>/_review/<branch slug>.md"', text)
         self.assertNotIn("<number>", text)
         self.assertIn("The remote is `origin`; with no `origin`, the first remote in `git remote -v`.", text)
@@ -293,12 +294,13 @@ PLAN = os.path.join(KIT, "plan.json")
 URL = "https://github.com/example/app/pull/1"
 FAKE_GH = """#!/bin/sh
 if [ "$#" -ne 5 ] || [ "$1" != pr ] || [ "$2" != view ] || [ "$3" != "%s" ] \\
-   || [ "$4" != --json ] || [ "$5" != state,comments,headRefName ]; then
+   || [ "$4" != --json ] || [ "$5" != state,comments,headRefName,headRefOid,baseRefName ]; then
   echo "fake gh: unexpected arguments: $*" >&2
   exit 97
 fi
 cat <<'EOF'
-{"state": "OPEN", "comments": [{"body": "Matches spec: yes\\n\\nRisky: none"}], "headRefName": "%s"}
+{"state": "OPEN", "comments": [{"body": "Matches spec: yes\\n\\nReviewed commit: @SHA@\\nReviewed base: @BASE@\\nRisky: @RISKY@", "viewerDidAuthor": true}],
+ "headRefName": "%s", "headRefOid": "@SHA@", "baseRefName": "@TARGET@"}
 EOF
 """ % (URL, "feat/sample")
 BAD_REASONS = {
@@ -306,12 +308,16 @@ BAD_REASONS = {
     "02_plan": "fail: plan.md: step 2 names no file",
     "03_build": "fail: lint failed (exit 1)",
     "04_verify": "fail: verify.md: AC2 has no evidence",
-    "05_ship": "fail: ship.md names no pull request link",
+    "05_ship": "fail: ship.md names no pull request link and no commit",
 }
 
 
 def git(args, cwd):
     subprocess.run(["git", "-c", "commit.gpgsign=false"] + list(args), cwd=cwd, check=True, capture_output=True)
+
+
+def head(cwd):
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
 def build(layout, checks=None):
@@ -349,26 +355,29 @@ def copy_sample(name, ws):
     shutil.copytree(os.path.join(KIT, "samples", name), ws, dirs_exist_ok=True)
 
 
-def fake_gh_env():
+def fake_gh_env(sha="0" * 40, risky="none", base="main " + "0" * 40):
+    """A PATH with a gh whose pull request ships sha, reviewed against base, its review ending in Risky: <risky>."""
     folder = make_tmp()
     if os.name == "nt":
         py = os.path.join(folder, "fake_gh.py")
         with open(py, "w", encoding="utf-8") as handle:
             handle.write(
                 "import sys\n"
-                "want = ['pr', 'view', %r, '--json', 'state,comments,headRefName']\n"
+                "want = ['pr', 'view', %r, '--json', 'state,comments,headRefName,headRefOid,baseRefName']\n"
                 "if sys.argv[1:] != want:\n"
                 "    sys.stderr.write('fake gh: unexpected arguments: ' + ' '.join(sys.argv[1:]) + '\\n')\n"
                 "    sys.exit(97)\n"
-                "print('{\"state\": \"OPEN\", \"comments\": [{\"body\": \"Matches spec: yes\\\\n\\\\nRisky: none\"}], \"headRefName\": \"feat/sample\"}')\n"
-                % URL
+                "print(%r)\n" % (URL, json.dumps({
+                    "state": "OPEN", "headRefName": "feat/sample", "headRefOid": sha, "baseRefName": base.split()[0],
+                    "comments": [{"body": "Reviewed commit: %s\nReviewed base: %s\nRisky: %s" % (sha, base, risky), "viewerDidAuthor": True}]}))
             )
         with open(os.path.join(folder, "gh.cmd"), "w", encoding="utf-8", newline="\r\n") as handle:
             handle.write('@echo off\n"%s" -I "%s" %%*\n' % (sys.executable, py))
         return {"PATH": folder + os.pathsep + os.environ.get("PATH", "")}
     path = os.path.join(folder, "gh")
     with open(path, "w", encoding="utf-8") as handle:
-        handle.write(FAKE_GH)
+        handle.write(FAKE_GH.replace("@SHA@", sha).replace("@RISKY@", risky).replace("@BASE@", base)
+                     .replace("@TARGET@", base.split()[0]))
     os.chmod(path, 0o755)
     return {"PATH": folder + os.pathsep + os.environ.get("PATH", "")}
 
@@ -406,6 +415,14 @@ class SoftwareKitTest(TmpCase):
     def ok(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def remote(self, root):
+        """Give root an origin whose name is on GitHub; what git reaches is the bare repository returned."""
+        bare = os.path.join(make_tmp(), "bare.git")
+        git(["init", "-q", "--bare", "-b", "main", bare], root)
+        git(["remote", "add", "origin", "https://github.com/example/app"], root)
+        git(["config", "url.%s.insteadOf" % bare, "https://github.com/example/app"], root)
+        return bare
+
     def good_run(self, layout, stages=STAGES):
         """The good sample checked stage by stage, the session root on the branch the fake gh names."""
         ws, root = self.built(layout)
@@ -417,8 +434,10 @@ class SoftwareKitTest(TmpCase):
             git(["commit", "-q", "--allow-empty", "-m", "start"], root)
         else:
             git(["switch", "-q", "-c", "feat/sample"], root)
+        self.remote(root)
+        git(["push", "-q", "origin", "HEAD:refs/heads/main"], root)
         copy_sample("good", ws)
-        env = fake_gh_env()
+        env = fake_gh_env(head(root), base="main " + head(root))
         for stage in stages:
             self.ok(run_ws(["check", stage, "sample"], cwd=ws, env=env))
         return ws, root
@@ -591,6 +610,129 @@ class SoftwareKitTest(TmpCase):
                 with open(os.path.join(root, "accent out.txt"), encoding="utf-8") as handle:
                     self.assertEqual(handle.read(), "José café\n")
                 self.assertEqual(runs.verdict(ws, "03_build", "demo"), "pass")
+
+    def follow(self, title, remote=True, base="main", merge="agent-after-green", reviewed=None, risky="none",
+               later="none", rewind=False):
+        """Do what the ship contract's list title and its last list say as an agent: command by command in the
+        order they stand there, up to the first ws check that refuses. The review names reviewed (the commit
+        that ships when None) and ends in risky; after the first pass the pull request's review says later,
+        and with rewind the base branch goes back one commit.
+        Returns (session root, where it lands, the commit, base before, whether every step was done)."""
+        ws, root = self.built("nested")
+        path = os.path.join(ws, "_meta", "workspace.json")
+        with open(path, encoding="utf-8") as handle:
+            config = dict(json.load(handle), merge=merge)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(config, handle)
+        git(["add", "."], root)
+        git(["commit", "-q", "-m", "workspace"], root)
+        land = root
+        if remote:
+            land = self.remote(root)
+            git(["push", "-q", "origin", *sorted({"main:main", "main:" + base})], root)
+        before = self.at(land, base)
+        git(["switch", "-q", "-c", "feat/sample"], root)
+        copy_sample("good", ws)
+        folder = os.path.join(ws, "stages", "05_ship", "output", "sample")
+        os.remove(os.path.join(folder, "ship.md"))
+        for stage in STAGES[:4]:
+            self.ok(run_ws(["check", stage, "sample"], cwd=ws))
+        git(["add", "."], root)
+        git(["commit", "-q", "-m", "change"], root)
+        sha = head(root)
+        onto = "%s %s" % (base, before)
+        agent = dict(fake_gh_env(sha, risky, onto), CLAUDECODE="1")
+        ship = "Pull request: %s\n" % URL
+        if title == "Without a pull request:":
+            ship = "Commit: %s\n\nReviewed commit: %s\nReviewed base: %s\nRisky: %s\n" % (sha, reviewed or sha, onto, risky)
+        lines = [line for name in (title, "After it landed:")
+                 for line in contract("05_ship").split("\n" + name + "\n")[1].split("\n\n")[0].splitlines()]
+        for line in lines:
+            if "Write `ship.md`" in line:
+                with open(os.path.join(folder, "ship.md"), "w", encoding="utf-8") as handle:
+                    handle.write(ship)
+            for command in re.findall(r"`((?:git|gh|ws check) [^`]*)`", line):
+                if "On `fail: <why>`" in line:
+                    continue
+                for name, value in (("<remote>", "origin" if remote else "."), ("<base branch>", base),
+                                    ("<full SHA>", sha), ("<run>", "sample")):
+                    command = command.replace(name, value)
+                words = shlex.split(command)
+                if words[0] == "ws":
+                    if run_ws(words[1:], cwd=ws, env=agent).returncode != 0:
+                        return root, land, sha, before, False
+                    agent.update(fake_gh_env(sha, later, onto))
+                    if rewind:
+                        rewind, before = False, self.at(land, base + "~1")
+                        git(["update-ref", "refs/heads/" + base, before], land)
+                elif words[:3] == ["gh", "pr", "merge"]:
+                    self.assertEqual(words[words.index("--match-head-commit") + 1], sha)
+                    other = os.path.join(make_tmp(), "forge")
+                    git(["clone", "-q", "-b", base, land, other], root)
+                    git(["-c", "user.name=t", "-c", "user.email=t@example.com", "merge", "-q", "--no-ff", "--no-edit",
+                         "origin/feat/sample"], other)
+                    git(["push", "-q", "origin", base], other)
+                elif words[0] == "git":
+                    git(words[1:], root)
+            if "bookkeeping commit" in line:
+                git(["add", "."], root)
+                git(["commit", "-q", "-m", "ship sample"], root)
+                if remote:
+                    git(["push", "-q", "origin", base], root)
+        return root, land, sha, before, True
+
+    def at(self, repo, rev):
+        return subprocess.run(["git", "rev-parse", rev], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    def test_ship_contract_order_lands_the_reviewed_commit_then_one_bookkeeping_commit(self):
+        for title, more in (("With gh:", {}), ("With gh:", {"base": "release"}), ("Without a pull request:", {}),
+                            ("Without a pull request:", {"remote": False})):
+            with self.subTest(title=title, more=more):
+                root, land, sha, before, done = self.follow(title, **more)
+                self.assertTrue(done)
+                base = more.get("base", "main")
+                self.assertEqual(self.at(land, base), head(root))
+                self.assertEqual(self.at(land, base + ("~1^2" if title == "With gh:" else "~1")), sha)
+                if base != "main":
+                    self.assertEqual(self.at(land, "main"), before)
+                changed = subprocess.run(["git", "diff", "--name-only", "HEAD~1", "HEAD"], cwd=root,
+                                         capture_output=True, text=True).stdout.split()
+                self.assertEqual(changed, ["werk/_meta/verdicts/sample.json",
+                                           "werk/stages/05_ship/output/sample/check.md",
+                                           "werk/stages/05_ship/output/sample/ship.md"])
+                clone = os.path.join(make_tmp(), "clone")
+                git(["clone", "-q", "-b", base, land, clone], root)
+                self.assertTrue(runs.is_finished(os.path.join(clone, "werk"), "sample"))
+                self.ok(run_ws(["doctor"], cwd=os.path.join(clone, "werk")))
+
+    def test_ship_contract_lands_nothing_without_a_clean_review_and_the_right_to_land(self):
+        plain, gh = "Without a pull request:", "With gh:"
+        for title, more in ((plain, {"reviewed": "1" * 40}), (plain, {"risky": "2 items"}), (plain, {"merge": "owner"}),
+                            (plain, {"reviewed": "1" * 40, "remote": False}), (plain, {"risky": "1 item", "remote": False}),
+                            (plain, {"merge": "owner", "remote": False}),
+                            (gh, {"risky": "2 items"}), (gh, {"later": "1 item"}), (gh, {"merge": "owner"}),
+                            (gh, {"rewind": True}), (plain, {"rewind": True}), (plain, {"rewind": True, "remote": False})):
+            with self.subTest(title=title, more=more):
+                root, land, _, before, done = self.follow(title, **more)
+                self.assertFalse(done)
+                self.assertEqual(self.at(land, "main"), before)
+                if "rewind" not in more:
+                    self.assertEqual(self.at(root, "main"), before)
+                passed = "merge" in more or "later" in more or "rewind" in more
+                self.assertEqual(runs.verdict(os.path.join(root, "werk"), "05_ship", "sample"), "pass" if passed else "fail")
+
+    def test_passed_ship_stage_is_read_again_and_never_rewritten(self):
+        ws, root = self.good_run("nested")
+        path = os.path.join(ws, "stages", "05_ship", "output", "sample", "check.md")
+        with open(path, encoding="utf-8") as handle:
+            before = handle.read()
+        for risky, code, why in (("none", 0, ""), ("1 item", 2, "Nothing may land now. Why: the review of commit")):
+            result = run_ws_as_owner(["check", "05_ship", "sample"], cwd=ws, 
+                                     env=fake_gh_env(head(root), risky, "main " + head(root)))
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertIn(why, result.stderr)
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), before)
 
     def test_kit_json_has_at_most_three_questions(self):
         self.assertLessEqual(len(kit_json()["questions"]), 3)

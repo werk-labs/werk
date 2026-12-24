@@ -165,6 +165,21 @@ class ConfigTest(TmpCase):
         self.assertIn("_meta/workspace.json", paths.config_problem(self.ws))
         self.assertEqual(paths.load_config(self.ws), paths.DEFAULT_CONFIG)
 
+    def test_owner_proxy_and_merge(self):
+        self.assertEqual((paths.DEFAULT_CONFIG["owner_proxy"], paths.DEFAULT_CONFIG["merge"]), (False, "owner"))
+        for key, good, bad in (
+                ("owner_proxy", (False, "claude", "ci-bot.2"), (True, "", "owner", "The-Owner", "a b", "a|b", "a\n", 1)),
+                ("merge", ("owner", "agent-after-green"), ("agent", True, "", ["owner"]))):
+            for value in good + bad:
+                with self.subTest(key=key, value=value):
+                    _write(self.file, json.dumps({key: value}))
+                    config, problem = paths.read_config(self.ws)
+                    if value in good and value is not True:
+                        self.assertIsNone(problem)
+                        self.assertEqual(config[key], value)
+                    else:
+                        self.assertIn('"%s"' % key, problem)
+
 
 class FailAndKitTest(unittest.TestCase):
     def test_fail_shape(self):

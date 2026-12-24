@@ -13,8 +13,26 @@ PARTIAL = 3
 PERSON = 4
 CRASHED = "check script crashed"
 WORDS = "\"<the owner's words>\""
+OWNER_MODES = ("pass", "skip", "reopen")
+SHIP = ("software", "05_ship")  # the kit and the stage no proxy decides
+# One of these set means an agent runs the shell. Which agent it is, nobody guesses.
+AGENT_VARS = ("AI_AGENT", "ANTIGRAVITY_AGENT", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PLUGIN_ROOT",
+              "CODEX_CI", "CODEX_PLUGIN_ROOT", "CODEX_SANDBOX", "CODEX_THREAD_ID", "CURSOR_AGENT",
+              "GROK_BUILD", "GROK_PLUGIN_ROOT", "PLUGIN_ROOT", "WERK_HARNESS")
 LEARN = ("Reopened %s. Next: make the correction and pass the check again; "
          "then offer /werk:learn in one line so the lesson is kept.\n")
+
+
+def _actor(config, stage):
+    # type: (dict, str) -> tuple
+    """(who an owner flag is recorded as, None), or (None, why it is refused)."""
+    agent = next((name for name in AGENT_VARS if os.environ.get(name)), None)
+    if agent is None and sys.stdin is not None and sys.stdin.isatty():
+        return "owner", None
+    proxy = config.get("owner_proxy")
+    if proxy and (config.get("kit"), stage) != SHIP:
+        return proxy, None
+    return None, "%s is set, so an agent runs this shell" % agent if agent else "there is no terminal"
 
 
 def scripts_for(ws, stage):
@@ -126,15 +144,15 @@ def _write(folder, text):
 
 def _tamper_finding(ws, config, stage, run, mode):
     # type: (str, dict, str, str, object) -> object
-    """A [stops work] message when _meta/verdicts.json is unusable or a verdict fails digest
-    verification, or None. Owner --pass/--fail/--skip may repair the targeted stage and run."""
-    tampered, problem = runs.tampered_verdicts(ws, config)
-    if problem is not None:
-        return ("[stops work] _meta/verdicts.json is not usable (%s). "
-                "Fix: remove _meta/verdicts.json and record each verdict again with ws check" % problem)
+    """A [stops work] message when a digest file is unusable or a verdict fails digest verification,
+    or None. Owner --pass/--fail/--skip may repair the targeted stage and run, whatever else is bad."""
+    tampered, unusable = runs.tampered_verdicts(ws, config)
+    if mode in ("pass", "fail", "skip") and (stage, run) in tampered:
+        return None
+    for name, why in unusable:
+        return ("[stops work] %s is not usable (%s). "
+                "Fix: remove %s and record each verdict it held again with ws check" % (name, why, name))
     for bad_stage, bad_run in tampered:
-        if mode in ("pass", "fail", "skip") and bad_stage == stage and bad_run == run:
-            continue
         shown = "" if bad_run == runs.UNNAMED else " " + bad_run
         words = ["ws", "check", bad_stage] + ([] if bad_run == runs.UNNAMED else [bad_run])
         fix = "record it again with %s (or --fail \"<why>\")" % paths.command(words, "--pass", WORDS)
@@ -183,7 +201,7 @@ def _settle_locked(ws, stage, run, text, reopen, mode=None):
         sys.stderr.write(finding + "\n")
         return 2
     folder = runs.run_folder(ws, stage, run)
-    digests, _ = runs.read_verdicts(ws)
+    digests, _ = runs.read_verdicts(ws, run)
     tampered = runs.verdict_tampered(ws, stage, run, digests, config)
     passed = runs.verdict(ws, stage, run) == "pass" and not tampered
     if reopen and not passed:
@@ -217,20 +235,31 @@ def run(ws, stage_arg, run_arg, mode, words, today):
     day = today.isoformat()
     again = paths.command(["ws", "check", stage_arg] + ([] if run_arg is None else [run_arg])
                           + ([] if mode is None else ["--" + mode, str(words)]))
+    actor = "owner"
     if mode is not None:
         words = " ".join(str(words).split())
         if not words:
             return _refuse("No words given", "--%s needs the owner's words" % mode,
                            _command(stage, run, "--" + mode, WORDS))
+    if mode in OWNER_MODES:
+        actor, why = _actor(config, stage)
+        if actor is None:
+            return _refuse("Only the owner may --%s" % mode, why,
+                           "the owner runs this in their own terminal: %s" % _command(stage, run, "--" + mode, WORDS))
     if mode == "reopen":
-        code = _settle(ws, stage, run, 'fail: reopened\nowner | %s | "%s"\n' % (day, words), True, again, mode)
+        code = _settle(ws, stage, run, 'fail: reopened\n%s | %s | "%s"\n' % (actor, day, words), True, again, mode)
         if code == 0:
             where = stage if run == runs.UNNAMED else "%s of %s" % (stage, _escaped(run))
             sys.stdout.write(LEARN % where)
         return code
-    digests, _ = runs.read_verdicts(ws)
+    digests, _ = runs.read_verdicts(ws, run)
     tampered = runs.verdict_tampered(ws, stage, run, digests, config)
-    if runs.verdict(ws, stage, run) == "pass" and not tampered:
+    passed = runs.verdict(ws, stage, run) == "pass" and not tampered
+    landing = passed and mode is None and (config.get("kit"), stage) == SHIP
+    if landing and config.get("merge") != "agent-after-green" and _actor(config, stage)[0] is None:
+        return _refuse("Only the owner lands this", '"merge" in _meta/workspace.json is "owner"',
+                       "the owner runs this in their own terminal, then lands it: %s" % _command(stage, run))
+    if passed and not landing:
         return _refuse("This stage has passed", "a passed stage is locked",
                        _command(stage, run, "--reopen", WORDS))
     folder = runs.run_folder(ws, stage, run)
@@ -249,11 +278,16 @@ def run(ws, stage_arg, run_arg, mode, words, today):
             return _refuse("No check script for %s" % stage, "a person decides this stage",
                            _command(stage, run, "--pass", WORDS))
         line1, line2, person = _from_scripts(ws, scripts, folder, day)
+        if landing:  # the verdict stays as it is: this only says whether it still holds right now
+            if person is None and line1 == "pass":
+                return 0
+            return _refuse("Nothing may land now", person if line1 == "pass" else line1[len(runs.FAIL_PREFIX):],
+                           _command(stage, run, "--reopen", WORDS))
         if person is not None and line1 == "pass":
             return _refuse("%s needs a person" % stage, person, _command(stage, run, "--pass", WORDS))
     else:
         line1 = runs.FAIL_PREFIX + words if mode == "fail" else "pass"
-        who = "skipped by the owner" if mode == "skip" else "owner"
+        who = "skipped by %s" % ("the owner" if actor == "owner" else actor) if mode == "skip" else actor
         line2 = '%s | %s | "%s"' % (who, day, words)
     refused = _settle(ws, stage, run, "%s\n%s\n" % (line1, line2), False, again, mode)
     if refused:

@@ -318,7 +318,7 @@ class VideoKitSampleTest(MediaKitTests, TmpCase):
                 v1 = {name: tree(os.path.join(ws, folder))[name] for folder, name in (
                     ("renders/sample", "sample-v1.mp4"), ("stages/05_render/output/sample", "render-v1.md"))}
                 for stage in ("03_storyboard", "04_assemble", "05_render"):
-                    self.ok(self.check(ws, path, stage, "--reopen", "start s02 one second later"))
+                    self.ok(self.owner_check(ws, path, stage, "--reopen", "start s02 one second later"))
                 archive = os.path.join(ws, "_archive", "03_storyboard", "sample-1")
                 os.makedirs(archive)
                 for name in ("sheet.tsv", "sheet.html", "frames"):

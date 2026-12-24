@@ -12,7 +12,8 @@ from werk import paths
 STAGE_RE = r"^[0-9][0-9][_-][a-z0-9][a-z0-9_-]*$"
 UNNAMED = ""
 CHECK_FILE = "check.md"
-VERDICTS_FILE = os.path.join("_meta", "verdicts.json")
+VERDICTS_FILE = os.path.join("_meta", "verdicts.json")  # one file for all runs, up to 1.1: read, never written
+VERDICTS_DIR = os.path.join("_meta", "verdicts")
 FAIL_PREFIX = "fail: "
 NOT_WORK = (CHECK_FILE, ".gitkeep")
 NOT_WORK_ANYWHERE = (".DS_Store",)
@@ -136,7 +137,7 @@ def verdict_why(ws, stage, run):
 
 def verdict_key(stage, run):
     # type: (str, str) -> str
-    """Normalized POSIX relative path for one check.md entry in _meta/verdicts.json."""
+    """Normalized POSIX relative path for one check.md entry in a digest file."""
     if run == UNNAMED:
         return "stages/%s/output/%s" % (stage, CHECK_FILE)
     return "stages/%s/output/%s/%s" % (stage, run, CHECK_FILE)
@@ -158,47 +159,59 @@ def verdict_digest(path):
         return None
 
 
-def read_verdicts(ws):
-    # type: (str) -> tuple
-    """(dict or None, problem or None) from _meta/verdicts.json.
+def verdicts_file(run):
+    # type: (str) -> str
+    """The digest file of one run, relative to the workspace. Only a plain slug names its file; any
+    other run name, which a file name may not hold, is hashed."""
+    plain = re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,199}", run)
+    name = run if plain else "run." + hashlib.sha256(os.fsencode(run)).hexdigest()
+    return os.path.join(VERDICTS_DIR, name + ".json")
 
-    When _meta/verdicts.json does not exist, returns (None, None).
-    """
-    path = os.path.join(ws, VERDICTS_FILE)
+
+def _read_digests(ws, rel):
+    # type: (str, str) -> tuple
+    """(digests, None) from one digest file, {} when it is missing; or ({}, what is wrong with it)."""
+    path = os.path.join(ws, rel)
     if not os.path.lexists(path):
-        return None, None
+        return {}, None
     try:
         with open(path, encoding="utf-8") as handle:
-            text = handle.read()
-    except (OSError, UnicodeDecodeError) as error:
-        return None, type(error).__name__
-    try:
-        data = json.loads(text)
+            data = json.load(handle)
     except json.JSONDecodeError as error:
-        return None, "not valid JSON (line %d)" % error.lineno
-    except (ValueError, RecursionError) as error:
-        return None, type(error).__name__
-    if not isinstance(data, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
-        return None, "must be a JSON object of strings"
+        return {}, (rel.replace(os.sep, "/"), "not valid JSON (line %d)" % error.lineno)
+    except (OSError, ValueError, RecursionError) as error:
+        return {}, (rel.replace(os.sep, "/"), type(error).__name__)
+    if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+        return {}, (rel.replace(os.sep, "/"), "must be a JSON object of strings")
     return data, None
+
+
+def read_verdicts(ws, run):
+    # type: (str, str) -> tuple
+    """(digests, None) for the verdicts of run: its own file over the old shared file. Or
+    ({}, (file, what is wrong with it))."""
+    old, problem = _read_digests(ws, VERDICTS_FILE)
+    own, own_problem = _read_digests(ws, verdicts_file(run))
+    problem = problem or own_problem
+    return ({}, problem) if problem else (dict(old, **own), None)
 
 
 def write_verdict_digest(ws, stage, run, digest):
     # type: (str, str, str, str) -> None
-    """Record digest for (stage, run) in _meta/verdicts.json atomically."""
-    digests, problem = read_verdicts(ws)
+    """Record digest for (stage, run) in the digest file of run atomically."""
+    rel = verdicts_file(run)
+    digests, problem = _read_digests(ws, rel)
     if problem is not None:
-        raise OSError("_meta/verdicts.json is not usable (%s)" % problem)
-    updated = dict(digests or {})
-    updated[verdict_key(stage, run)] = digest
-    meta = os.path.join(ws, "_meta")
-    os.makedirs(meta, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".verdicts.", suffix=".tmp", dir=meta)
+        raise OSError("%s is not usable (%s)" % problem)
+    digests[verdict_key(stage, run)] = digest
+    folder = os.path.join(ws, VERDICTS_DIR)
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".verdicts.", suffix=".tmp", dir=folder)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(updated, handle, indent=2, sort_keys=True)
+            json.dump(digests, handle, indent=2, sort_keys=True)
             handle.write("\n")
-        os.replace(tmp, os.path.join(ws, VERDICTS_FILE))
+        os.replace(tmp, os.path.join(ws, rel))
     except BaseException:
         try:
             os.remove(tmp)
@@ -223,7 +236,7 @@ def _requires_digest(config):
 
 def verdict_tampered(ws, stage, run, digests=None, config=None):
     # type: (str, str, str, Optional[dict], Optional[dict]) -> bool
-    """True when check.md exists and does not match its recorded digest in _meta/verdicts.json.
+    """True when check.md exists and does not match its recorded digest.
 
     Pre-1.1 workspaces without an entry for a legacy check.md stay compatible; workspaces created
     with Werk 1.1 or newer require every check.md to have a matching recorded digest.
@@ -241,17 +254,22 @@ def verdict_tampered(ws, stage, run, digests=None, config=None):
 
 def tampered_verdicts(ws, config=None):
     # type: (str, Optional[dict]) -> tuple
-    """([(stage, run), ...], problem or None) for every check.md that fails digest verification."""
+    """([(stage, run), ...] for every check.md that fails digest verification, [(file, what is wrong
+    with it), ...] for every digest file that is not usable)."""
     config = paths.load_config(ws) if config is None else config
-    digests, problem = read_verdicts(ws)
+    _, problem = _read_digests(ws, VERDICTS_FILE)
     if problem is not None:
-        return [], problem
-    found = []
+        return [], [problem]
+    found, problems = [], []
     for run in runs(ws, config):
+        digests, problem = read_verdicts(ws, run)
+        if problem is not None:
+            problems.append(problem)
+            continue
         for stage in stages(ws):
             if verdict(ws, stage, run) not in (None, "bad") and verdict_tampered(ws, stage, run, digests, config):
                 found.append((stage, run))
-    return found, None
+    return found, problems
 
 
 def current_stage(ws, run):

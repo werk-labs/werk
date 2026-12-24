@@ -20,8 +20,8 @@ Claude names what to open, then waits. You say pass or fail and why. It records 
 2. Reads the kit name from `_meta/workspace.json`, and the kit's `review_artifact` from its `kit.json`.
 3. Names the one artifact to open, with its link or path. A kit that names none gets the stage's output file in the run folder.
 4. Stops and waits. It asks what you decide, pass or fail, and why. It never invents your words and never decides for you.
-5. Records your words, copied as you said them: `ws check <stage> <run> --pass '<words>'` or `ws check <stage> <run> --fail '<words>'`. A single quote in your words is written `'\''`.
-6. Shows the verdict. After a fail it says what the stage's output needs and runs `ws brief` to show it. It never merges a pull request. You do that.
+5. Records your words, copied as you said them: `ws check <stage> <run> --pass '<words>'` or `ws check <stage> <run> --fail '<words>'`. A single quote in your words is written `'\''`. A pass is yours to run in your own terminal, unless `owner_proxy` names the agent: see [ws check](../commands/check.md).
+6. Shows the verdict. After a fail it says what the stage's output needs and runs `ws brief` to show it. It merges a pull request only when `merge` is `agent-after-green` and every check is green. Else you do that.
 
 The artifact and its stage come from the kit:
 
@@ -31,7 +31,7 @@ The artifact and its stage come from the kit:
 - video: stage `03_storyboard`, the contact sheet, sheet.html in the 03_storyboard run folder
 - blank: no stage is named, so Claude names the output file of the stage you pick
 
-In the software kit a reviewer agent writes the one review comment for a pull request. It reads the saved diff, the spec and the plan, and it cannot edit files. The kit's `05_ship` contract says how the comment reaches the pull request. The `05_ship` check can pass by itself. That happens when `gh` finds a pull request for this branch, open or merged, with a review comment. The script then records the pass and the run locks. When `gh` cannot read it, the verdict is yours.
+In the software kit a reviewer agent writes the one review comment for a pull request. It reads the saved diff, the spec and the plan, and it cannot edit files. The kit's `05_ship` contract says how the comment reaches the pull request. The `05_ship` check can pass by itself. That happens when `gh` finds a pull request for this branch, still open, with a review comment that names the exact commit and base and ends with `Risky: none`. The script then records the pass and the run locks. When `gh` cannot read it, the verdict is yours.
 
 ## What it writes
 

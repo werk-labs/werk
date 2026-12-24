@@ -14,7 +14,7 @@ Show where the work stands. Put what needs the person first.
    If its first line starts with `workspace.json is unreadable:`, such as `workspace.json is unreadable: _meta/workspace.json is not valid JSON (line 1)`, show that line, stop and offer /werk:doctor.
 2. Show the "Needs you" section first, as it is. If it says "Nothing.", say so.
 3. Then show the open runs and the "Next" line, shortly.
-4. For each item in "Needs you", say in one line what the person can do. A "review" line, which may end in `: open <artifact>`, means no verdict exists yet: point to /werk:review, which names what to open and records the person's own words with `ws check <stage> <run>`. `--skip` is the person's choice too. Run a verdict only when the person says so. A "fix" line means: the check failed, so the stage's output needs work.
+4. For each item in "Needs you", say in one line what the person can do. A "review" line, which may end in `: open <artifact>`, means no verdict exists yet: point to /werk:review, which names what to open and records the person's own words with `ws check <stage> <run>`. `--skip` is the person's choice too, run in their own terminal. Run a verdict only when the person says so. A "fix" line means: the check failed, so the stage's output needs work.
 5. `--reopen` applies only to a stage that already passed. Offer it only then.
 
 ## Reads

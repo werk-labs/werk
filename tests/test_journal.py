@@ -9,7 +9,7 @@ import unittest
 from datetime import datetime
 from unittest import mock
 
-from helpers import LAYOUTS, PLUGIN, TmpCase, make_tmp, make_workspace, run_ws
+from helpers import LAYOUTS, PLUGIN, TmpCase, make_tmp, make_workspace, run_ws, run_ws_as_owner
 
 from werk import brief, journal
 
@@ -235,7 +235,7 @@ class JournalTest(TmpCase):
                 handle.write("work\n")
             self.assertEqual(run_ws(["journal"], cwd=sub, stdin='{"hook_event_name": "SessionEnd"}')
                              .returncode, 0)  # an earlier session: sets the cut-off
-            result = run_ws(["check", "01", "teaser", "--pass", "looks right"], cwd=sub)
+            result = run_ws_as_owner(["check", "01", "teaser", "--pass", "looks right"], cwd=sub)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(run_ws(["journal", "--next", "x"], cwd=sub).returncode, 0)
             result = run_ws(["journal"], cwd=sub, stdin='{"hook_event_name": "SessionEnd"}')

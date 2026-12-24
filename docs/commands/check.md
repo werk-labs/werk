@@ -45,6 +45,8 @@ All scripts run, and what they print goes to your terminal. The first failure gi
 
 With `--pass`, `--fail` or `--skip` no script runs, and the owner's words are the check. A skip is a pass that says `skipped by the owner`. A stage with no script is a person check.
 
+`--pass`, `--skip` and `--reopen` are the owner's. They are refused without a terminal and in a shell that an agent runs. To let an agent use them, set `owner_proxy` in `_meta/workspace.json` to its name, such as `"claude"`. The verdict then holds that name, never `owner`. The software stage `05_ship` takes no proxy: run it in your own terminal.
+
 The verdict goes in `check.md` beside the output. Line one is `pass` or `fail: <why>`. Line two says who or what checked, the date and, for a person, their words:
 
 ```text
@@ -74,7 +76,7 @@ pass
 script: partial-one | 2026-12-15 | partial: partial-one: two screenshots were pasted
 ```
 
-A pass locks the run folder. The guard refuses edits in it. `ws check` writes `check.md` read-only and stores its SHA-256 digest in `_meta/verdicts.json`. If a verdict is changed outside `ws check`, `ws doctor` and later `ws check` runs stop with a finding. `--reopen WORDS` turns the pass into `fail: reopened` with the owner's words and unlocks the folder. The reopen prints one line that points to `/werk:learn`, so the lesson is kept. A written verdict rebuilds `NOW.md` under the workspace lock.
+A pass locks the run folder. The guard refuses edits in it. `ws check` writes `check.md` read-only and stores its SHA-256 digest in `_meta/verdicts/`, one file per run. The older `_meta/verdicts.json` is still read. If a verdict is changed outside `ws check`, `ws doctor` and later `ws check` runs stop with a finding. `--reopen WORDS` turns the pass into `fail: reopened` with the owner's words and unlocks the folder. The reopen prints one line that points to `/werk:learn`, so the lesson is kept. A written verdict rebuilds `NOW.md` under the workspace lock.
 
 ## Exit codes
 
@@ -111,6 +113,20 @@ This stage has passed. Why: a passed stage is locked. Next: <the ws check comman
 
 Reopen it with `ws check <stage> <run> --reopen "<the owner's words>"`, then fix the work.
 
+The software stage `05_ship` answers otherwise. On its pass, `ws check` reads the reviews again and writes nothing. It exits `0` when the commit may land now, else `2` with one of these:
+
+```text
+Nothing may land now. Why: <the script's reason>. Next: <the ws check command with --reopen and your words>
+```
+
+A review, the pull request or the branch changed after the pass. Reopen the stage, or decide yourself.
+
+```text
+Only the owner lands this. Why: "merge" in _meta/workspace.json is "owner". Next: the owner runs this in their own terminal, then lands it: <the ws check command>
+```
+
+An agent asked, and `merge` leaves the landing to you.
+
 ```text
 Nothing to reopen. Why: <stage> has no pass for this run. Next: ws check <stage> <run>
 ```
@@ -122,6 +138,12 @@ No words given. Why: --<flag> needs the owner's words. Next: <the ws check comma
 ```
 
 Give the words after the flag.
+
+```text
+Only the owner may --<flag>. Why: <why>. Next: the owner runs this in their own terminal: <the ws check command with the flag and your words>
+```
+
+There is no terminal, or an agent runs the shell. Run the command yourself.
 
 ```text
 Could not write the verdict. Why: <path>: <error>. Next: ls -la <folder>

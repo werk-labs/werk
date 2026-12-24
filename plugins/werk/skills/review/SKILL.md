@@ -11,11 +11,11 @@ Hand one artifact to the person and record their verdict in their own words. A g
 ## Steps
 
 1. Find the stage and the run. Three signals start this skill: a stage with no check script (a person decides it), the answer of `ws check <stage> <run>` that a stage needs a person (its Why line says why), or a line `review <stage>/<run>` in `ws brief`.
-2. Read the kit name from `_meta/workspace.json` (in `werk/` or in the current folder). Read `review_artifact` from `../../kits/<kit>/kit.json`, seen from this skill's own folder (the "Base directory" Claude Code names when it loads the skill). Open both with the Read tool, never with a shell command.
+2. Read the kit name, `owner_proxy` and `merge` from `_meta/workspace.json` (in `werk/` or in the current folder). Read `review_artifact` from `../../kits/<kit>/kit.json`, seen from this skill's own folder (the "Base directory" Claude Code names when it loads the skill). Open both with the Read tool, never with a shell command.
 3. Name the one artifact to open, such as the pull request, with its link or path. If the kit names none, name the stage's output file in the run folder.
 4. Stop and wait. Ask what the person decides, pass or fail, and why. Never invent the person's words. Never pass or fail for them.
-5. Record it with their own words, copied as they said them: `ws check <stage> <run> --pass '<words>'` or `ws check <stage> <run> --fail '<words>'`. The words are one literal argument in single quotes. Change nothing in them except a single quote, which is written `'\''`. Example: the words `use "x" for $HOME, don't` become `ws check 02_plan add-login --pass 'use "x" for $HOME, don'\''t'`. Without words, ask again. Without them the gate stays open.
-6. Show the verdict. After a fail, say what the stage's output needs, and run `ws brief` to show it. Never merge a pull request; the person does that.
+5. Record it with their own words, copied as they said them: `ws check <stage> <run> --pass '<words>'` or `ws check <stage> <run> --fail '<words>'`. The words are one literal argument in single quotes. Change nothing in them except a single quote, which is written `'\''`. Example: the words `use "x" for $HOME, don't` become `ws check 02_plan add-login --pass 'use "x" for $HOME, don'\''t'`. `--pass`, `--skip` and `--reopen` work only in the person's own terminal: give them the command to run. When `owner_proxy` names you, run it yourself, and the record then holds your name; the software stage 05_ship never takes a proxy. Without words, ask again. Without them the gate stays open.
+6. Show the verdict. After a fail, say what the stage's output needs, and run `ws brief` to show it. Merge a pull request only when `merge` is `agent-after-green` and every check is green, as the 05_ship contract says; else the person does that.
 
 ## Reads
 

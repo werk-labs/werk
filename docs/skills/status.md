@@ -33,7 +33,7 @@ Nothing recorded.
 4. Says in one line what you can do about each Needs you item:
    - A `review` line means no verdict exists yet. Claude points to [/werk:review](review.md). That skill names what to open and records your own words as the verdict.
    - A `fix` line means the check failed, so the stage's output needs work.
-   - `--skip` is your choice too. To skip, you give your words, and Claude runs `ws check <stage> <run> --skip "<the owner's words>"`.
+   - `--skip` is your choice too. To skip, you run `ws check <stage> <run> --skip "<the owner's words>"` in your own terminal.
 
    Claude runs a verdict only when you say so. A bare `ws check <stage> <run>` runs the stage's scripts, or says that a person decides.
 5. Offers `--reopen` only for a stage that already passed.

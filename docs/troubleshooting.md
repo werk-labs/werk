@@ -75,7 +75,7 @@ WERK-GUARD: this run has passed. Why: a passed stage is locked. Next: <the ws ch
 
 Why: A pass locks the run folder after its check. The guard refuses the edits it sees there. It reads commands on a best-effort basis, so a write it cannot see gets through. See the limits on [Guard refusals](rules/guard-refusals.md#limits).
 
-What to do: Only you reopen a passed run. Tell Claude what is wrong, in your own words. Claude runs `ws check <stage> <run> --reopen "<your words>"`. Then make the correction and pass the check again. See [ws check](commands/check.md) and [Only ws check writes a verdict](rules/only-ws-check-writes-a-verdict.md).
+What to do: Only you reopen a passed run. In your own terminal, run `ws check <stage> <run> --reopen "<your words>"`. Then make the correction and pass the check again. See [ws check](commands/check.md) and [Only ws check writes a verdict](rules/only-ws-check-writes-a-verdict.md).
 
 ### `WERK-GUARD: <name>/ is protected`
 

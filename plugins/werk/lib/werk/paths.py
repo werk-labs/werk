@@ -19,6 +19,8 @@ DEFAULT_CONFIG = {
     "created_with": "",
     "run_folders": True,
     "protected": [],
+    "owner_proxy": False,
+    "merge": "owner",
 }
 MANIFESTS = (
     "package.json",
@@ -36,6 +38,13 @@ PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(_
 KITS_DIR = os.path.join(PLUGIN_ROOT, "kits")
 
 
+def _is_proxy_name(value):
+    # type: (object) -> bool
+    """One word, as the verdict line needs it, that nobody can take for the owner."""
+    return (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", value) is not None
+            and "owner" not in value.lower())
+
+
 KIT_RE = r"[a-z0-9-]+"
 # What each key must hold, as the edit an owner makes: (key, test, the value to set).
 CONFIG_RULES = (
@@ -46,6 +55,9 @@ CONFIG_RULES = (
     ("run_folders", lambda v: isinstance(v, bool), "true or false"),
     ("protected", lambda v: isinstance(v, list) and all(is_relative_path(e) for e in v),
      "a list of folder names, or []"),
+    ("owner_proxy", lambda v: v is False or _is_proxy_name(v),
+     "false, or the name of the agent that may act for the owner"),
+    ("merge", lambda v: v in ("owner", "agent-after-green"), '"owner" or "agent-after-green"'),
 )
 
 

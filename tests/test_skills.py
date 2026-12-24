@@ -97,6 +97,11 @@ class SkillsTest(TmpCase):
             with self.subTest(skill=name):
                 self.assertNotIn(EM_DASH, read(name))
 
+    def test_review_knows_the_owner_flags_and_the_merge_policy(self):
+        text = read("review")
+        self.assertLess(text.index("`owner_proxy`"), text.index("own terminal"))
+        self.assertIn("only when `merge` is `agent-after-green` and every check is green", text)
+
     def test_new_asks_kit_questions_before_proposing_stages(self):
         steps = read("new").split("## Steps")[1].split("## The plan file")[0]
         self.assertLess(steps.index("kit's own questions"), steps.index("Turn the answers into stages"))

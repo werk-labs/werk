@@ -34,7 +34,7 @@
   "review_artifact": "the pull request",
   "review_stage": "05_ship",
   "hard_rules": [
-    "Every change goes through a short branch and a pull request; never commit to the default branch.",
+    "Every change goes through a short branch and a review; only the reviewed commit lands on the default branch, by pull request unless the owner said otherwise.",
     "Name the lane, small or full, in one line before you start; a small change skips the stages: [_shared/lanes.md](_shared/lanes.md)."
   ],
   "tools": [

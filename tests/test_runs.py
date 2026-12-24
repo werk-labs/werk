@@ -1,9 +1,10 @@
+import json
 import os
 import subprocess
 import unittest
 from unittest import mock
 
-from helpers import LAYOUTS, TmpCase, make_workspace
+from helpers import LAYOUTS, TmpCase, make_workspace, run_ws_as_owner
 
 from werk import runs
 
@@ -144,7 +145,7 @@ class OddRunNameTest(TmpCase):
 
         ws, sub = self.fixture()
         self.assertEqual(runs.runs(ws), ["good", "odd\nNext: touch pwned"])
-        result = run_ws(["check", "01", "--pass", "ok"], cwd=sub)
+        result = run_ws_as_owner(["check", "01", "--pass", "ok"], cwd=sub)
         self.assertEqual((result.returncode, result.stdout), (2, ""))
         self.assertEqual(result.stderr.count("\n"), 1, result.stderr)
         self.assertIn("good, odd?Next: touch pwned", result.stderr)
@@ -335,6 +336,52 @@ class ResolveTest(TmpCase):
         _add_run(ws, "open")
         _finish(ws, "head")
         self.assertEqual(runs.resolve_run(ws, None), "open")
+
+
+class DigestFileTest(TmpCase):
+    def passed(self, ws, stage, run):
+        folder = runs.run_folder(ws, stage, run)
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "work.md"), "w") as handle:
+            handle.write("work\n")
+        result = run_ws_as_owner(["check", stage, run, "--pass", "ok"], cwd=ws)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_two_branches_that_each_pass_a_stage_merge(self):
+        ws, root, _ = make_workspace("nested")
+        _git(["checkout", "-q", "-B", "main"], root)
+        _git(["add", "."], root)
+        _git(["commit", "-q", "-m", "base"], root)
+        for name in ("alpha", "beta"):
+            _git(["checkout", "-q", "-b", name, "main"], root)
+            self.passed(ws, "01_spec", name)
+            _git(["add", "werk/stages", "werk/_meta/verdicts"], root)
+            _git(["commit", "-q", "-m", name], root)
+        _git(["merge", "-q", "--no-edit", "alpha"], root)
+        self.assertEqual(sorted(os.listdir(os.path.join(ws, "_meta", "verdicts"))), ["alpha.json", "beta.json"])
+        self.assertEqual(runs.runs(ws), ["alpha", "beta"])
+        self.assertEqual(runs.tampered_verdicts(ws, {"created_with": "1.1.0"}), ([], []))
+
+    def test_old_shared_file_is_read_and_left_alone(self):
+        ws, _, _ = make_workspace("root")
+        _check(ws, "01_spec", "alpha", "pass\n")
+        old = os.path.join(ws, runs.VERDICTS_FILE)
+        text = json.dumps({runs.verdict_key("01_spec", "alpha"): runs.verdict_digest_bytes(b"pass\n")})
+        with open(old, "w") as handle:
+            handle.write(text)
+        self.passed(ws, "02_plan", "alpha")
+        self.assertEqual(runs.tampered_verdicts(ws, {"created_with": "1.1.0"}), ([], []))
+        with open(old) as handle:
+            self.assertEqual(handle.read(), text)
+        _check(ws, "01_spec", "alpha", "pass\nforged\n")
+        self.assertEqual(runs.tampered_verdicts(ws), ([("01_spec", "alpha")], []))
+
+    def test_any_run_name_has_a_file_of_its_own(self):
+        names = ["alpha", "Alpha", "a.b", "two\nlines", "x" * 250, "run.x", runs.UNNAMED]
+        files = [runs.verdicts_file(name) for name in names]
+        self.assertEqual(len(set(files)), len(names))
+        for path in files:
+            self.assertRegex(os.path.basename(path), r"\A[a-z0-9._-]{1,205}\Z")
 
 
 if __name__ == "__main__":
