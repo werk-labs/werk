@@ -13,6 +13,8 @@ STAGE_RE = r"^[0-9][0-9][_-][a-z0-9][a-z0-9_-]*$"
 UNNAMED = ""
 CHECK_FILE = "check.md"
 VERDICTS_FILE = os.path.join("_meta", "verdicts.json")
+VERDICTS_DIR = os.path.join("_meta", "verdicts")
+_SAFE_VERDICT_RUN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 FAIL_PREFIX = "fail: "
 NOT_WORK = (CHECK_FILE, ".gitkeep")
 NOT_WORK_ANYWHERE = (".DS_Store",)
@@ -158,15 +160,21 @@ def verdict_digest(path):
         return None
 
 
-def read_verdicts(ws):
-    # type: (str) -> tuple
-    """(dict or None, problem or None) from _meta/verdicts.json.
+def verdict_file(ws, run):
+    # type: (str, str) -> str
+    """Path to the per-run digest file in _meta/verdicts/."""
+    if run == UNNAMED:
+        name = ".unnamed.json"
+    elif _SAFE_VERDICT_RUN.fullmatch(run):
+        name = run + ".json"
+    else:
+        name = ".run-" + hashlib.sha256(run.encode("utf-8")).hexdigest()[:16] + ".json"
+    return os.path.join(ws, VERDICTS_DIR, name)
 
-    When _meta/verdicts.json does not exist, returns (None, None).
-    """
-    path = os.path.join(ws, VERDICTS_FILE)
-    if not os.path.lexists(path):
-        return None, None
+
+def _read_verdict_file(path):
+    # type: (str) -> tuple
+    """(dict or None, problem or None) from one digest JSON file."""
     try:
         with open(path, encoding="utf-8") as handle:
             text = handle.read()
@@ -183,22 +191,59 @@ def read_verdicts(ws):
     return data, None
 
 
+def read_verdicts(ws):
+    # type: (str) -> tuple
+    """(dict or None, problem or None) from legacy _meta/verdicts.json and _meta/verdicts/*.json.
+
+    Per-run entries override legacy entries for the same key. Returns (None, None) when neither exists.
+    """
+    merged = {}
+    found_any = False
+    legacy_path = os.path.join(ws, VERDICTS_FILE)
+    if os.path.lexists(legacy_path):
+        found_any = True
+        legacy, problem = _read_verdict_file(legacy_path)
+        if problem is not None:
+            return None, problem
+        merged.update(legacy)
+    vdir = os.path.join(ws, VERDICTS_DIR)
+    if os.path.lexists(vdir):
+        if not os.path.isdir(vdir):
+            return None, "_meta/verdicts is not a directory"
+        try:
+            names = sorted(name for name in os.listdir(vdir) if name.endswith(".json"))
+        except OSError as error:
+            return None, "_meta/verdicts: %s" % type(error).__name__
+        for name in names:
+            found_any = True
+            data, problem = _read_verdict_file(os.path.join(vdir, name))
+            if problem is not None:
+                return None, "%s: %s" % (name, problem)
+            merged.update(data)
+    if not found_any:
+        return None, None
+    return merged, None
+
+
 def write_verdict_digest(ws, stage, run, digest):
     # type: (str, str, str, str) -> None
-    """Record digest for (stage, run) in _meta/verdicts.json atomically."""
-    digests, problem = read_verdicts(ws)
-    if problem is not None:
-        raise OSError("_meta/verdicts.json is not usable (%s)" % problem)
-    updated = dict(digests or {})
+    """Record digest for (stage, run) in its per-run file _meta/verdicts/<run>.json atomically."""
+    dest = verdict_file(ws, run)
+    updated = {}
+    if os.path.lexists(dest):
+        existing, problem = _read_verdict_file(dest)
+        if problem is not None:
+            raise OSError("%s is not usable (%s)" % (os.path.relpath(dest, ws), problem))
+        updated.update(existing)
     updated[verdict_key(stage, run)] = digest
-    meta = os.path.join(ws, "_meta")
-    os.makedirs(meta, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".verdicts.", suffix=".tmp", dir=meta)
+    vdir = os.path.join(ws, VERDICTS_DIR)
+    os.makedirs(vdir, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".verdicts.", suffix=".tmp", dir=vdir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             json.dump(updated, handle, indent=2, sort_keys=True)
             handle.write("\n")
-        os.replace(tmp, os.path.join(ws, VERDICTS_FILE))
+        os.replace(tmp, dest)
     except BaseException:
         try:
             os.remove(tmp)

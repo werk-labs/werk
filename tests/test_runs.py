@@ -140,11 +140,11 @@ class OddRunNameTest(TmpCase):
         return ws, sub
 
     def test_two_unfinished_runs_stop_and_list_both(self):
-        from helpers import run_ws
+        from helpers import run_ws_as_owner
 
         ws, sub = self.fixture()
         self.assertEqual(runs.runs(ws), ["good", "odd\nNext: touch pwned"])
-        result = run_ws(["check", "01", "--pass", "ok"], cwd=sub)
+        result = run_ws_as_owner(["check", "01", "--pass", "ok"], cwd=sub)
         self.assertEqual((result.returncode, result.stdout), (2, ""))
         self.assertEqual(result.stderr.count("\n"), 1, result.stderr)
         self.assertIn("good, odd?Next: touch pwned", result.stderr)
@@ -335,6 +335,61 @@ class ResolveTest(TmpCase):
         _add_run(ws, "open")
         _finish(ws, "head")
         self.assertEqual(runs.resolve_run(ws, None), "open")
+
+
+class VerdictDigestPerRunTest(TmpCase):
+    def test_two_branches_merge_verdict_digests_without_conflict(self):
+        ws, root, _ = make_workspace("nested")
+        _git(["switch", "-q", "-c", "main"], root)
+        _git(["add", "werk"], root)
+        _git(["commit", "-q", "-m", "base"], root)
+
+        _git(["switch", "-q", "-c", "branch-a", "main"], root)
+        _add_run(ws, "alpha")
+        _check(ws, "01_spec", "alpha", "pass\n")
+        runs.write_verdict_digest(ws, "01_spec", "alpha", runs.verdict_digest(
+            os.path.join(runs.run_folder(ws, "01_spec", "alpha"), runs.CHECK_FILE)))
+        _git(["add", "werk"], root)
+        _git(["commit", "-q", "-m", "pass alpha"], root)
+
+        _git(["switch", "-q", "-c", "branch-b", "main"], root)
+        _add_run(ws, "beta")
+        _check(ws, "01_spec", "beta", "pass\n")
+        runs.write_verdict_digest(ws, "01_spec", "beta", runs.verdict_digest(
+            os.path.join(runs.run_folder(ws, "01_spec", "beta"), runs.CHECK_FILE)))
+        _git(["add", "werk"], root)
+        _git(["commit", "-q", "-m", "pass beta"], root)
+
+        merged = subprocess.run(["git", "merge", "--no-edit", "branch-a"], cwd=root,
+                                capture_output=True, text=True)
+        self.assertEqual(merged.returncode, 0, merged.stdout + merged.stderr)
+        digests, problem = runs.read_verdicts(ws)
+        self.assertIsNone(problem)
+        self.assertIn("stages/01_spec/output/alpha/check.md", digests)
+        self.assertIn("stages/01_spec/output/beta/check.md", digests)
+
+    def test_legacy_verdicts_json_still_read_and_untouched_on_new_write(self):
+        import json
+
+        ws, _, _ = make_workspace("root")
+        _add_run(ws, "alpha")
+        _check(ws, "01_spec", "alpha", "pass\n")
+        legacy_digest = runs.verdict_digest(os.path.join(runs.run_folder(ws, "01_spec", "alpha"), runs.CHECK_FILE))
+        legacy_path = os.path.join(ws, "_meta", "verdicts.json")
+        legacy_content = json.dumps({"stages/01_spec/output/alpha/check.md": legacy_digest}, indent=2) + "\n"
+        with open(legacy_path, "w", encoding="utf-8") as handle:
+            handle.write(legacy_content)
+
+        _check(ws, "02_plan", "alpha", "pass\n")
+        plan_digest = runs.verdict_digest(os.path.join(runs.run_folder(ws, "02_plan", "alpha"), runs.CHECK_FILE))
+        runs.write_verdict_digest(ws, "02_plan", "alpha", plan_digest)
+
+        digests, problem = runs.read_verdicts(ws)
+        self.assertIsNone(problem)
+        self.assertEqual(digests["stages/01_spec/output/alpha/check.md"], legacy_digest)
+        self.assertEqual(digests["stages/02_plan/output/alpha/check.md"], plan_digest)
+        with open(legacy_path, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), legacy_content)
 
 
 if __name__ == "__main__":
