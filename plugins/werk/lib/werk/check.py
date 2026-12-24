@@ -1,7 +1,9 @@
 """ws check: the only writer of a verdict file (check.md), from check scripts or the owner's words."""
+import importlib.util
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,17 +17,6 @@ PERSON = 4
 CRASHED = "check script crashed"
 WORDS = "\"<the owner's words>\""
 OWNER_MODES = ("pass", "skip", "reopen")
-AGENT_ENV_VARS = (
-    ("CLAUDECODE", "claude-code"),
-    ("CLAUDE_CODE_ENTRYPOINT", "claude-code"),
-    ("CODEX_SANDBOX", "codex"),
-    ("CODEX_THREAD_ID", "codex"),
-    ("CODEX_CI", "codex"),
-    ("ANTIGRAVITY_AGENT", "antigravity"),
-    ("GROK_BUILD", "grok-build"),
-    ("CURSOR_AGENT", "cursor"),
-    ("AI_AGENT", "agent"),
-)
 LEARN = ("Reopened %s. Next: make the correction and pass the check again; "
          "then offer /werk:learn in one line so the lesson is kept.\n")
 
@@ -40,13 +31,7 @@ _SHIP_COMMIT_LINE = re.compile(
 def _detect_agent():
     # type: () -> tuple
     """(env_var, agent_name) if inside an agent shell, else (None, None)."""
-    for var, default_name in AGENT_ENV_VARS:
-        value = os.environ.get(var, "").strip()
-        if value and value.lower() not in ("0", "false"):
-            if var == "AI_AGENT" and paths.is_valid_proxy_name(value):
-                return var, value
-            return var, default_name
-    return None, None
+    return paths.detect_agent_env()
 
 
 def _actor_for_mode(config, mode):
@@ -101,55 +86,137 @@ def _git_rev_parse(folder, rev):
     return sha if _FULL_SHA_RE.match(sha) else None
 
 
-def _check_shipping_commit_binding(ws, folder, stage, run, words):
-    # type: (str, str, str, str, str) -> object
-    """Return a refusal message when words do not bind to the full shipping SHA, else None."""
+def _load_ship_checker():
+    # type: () -> object
+    """Load the installed software kit's 05_ship.py helper module, or None."""
+    try:
+        script_path = os.path.join(kitfile.folder("software"), "checks", "05_ship.py")
+    except (paths.KitError, OSError):
+        return None
+    if not os.path.isfile(script_path):
+        return None
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location("werk_software_05_ship", script_path)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception:
+        return None
+    finally:
+        sys.dont_write_bytecode = prev
+
+
+def _forge_shipping_sha(ws, content, stage, mode):
+    # type: (str, str, str, str) -> tuple
+    """(forge_sha or None, refusal or None) for a PR/MR declared in ship.md when its CLI answers."""
+    ship_mod = _load_ship_checker()
+    if ship_mod is None:
+        return None, None
+    target = ship_mod._classify_shipping_target(content)
+    if target is None or target[0] not in ("github", "gitlab"):
+        return None, None
+    kind = target[0]
+    url = target[1]
+    label = "pull request" if kind == "github" else "merge request"
+    cli_name = "gh" if kind == "github" else "glab"
+    cli = shutil.which(cli_name)
+    if cli is None:
+        return None, None
+    try:
+        if kind == "github":
+            _, _, _, pr_sha, returned_url = ship_mod.read_pull_request(cli, url)
+        else:
+            _, _, _, pr_sha, returned_url = ship_mod.read_merge_request(cli, target[2], target[3], target[4])
+    except ValueError:
+        return None, None
+    mismatch = ship_mod._verify_forge_identity(ws, label, url, returned_url)
+    if mismatch is not None:
+        return None, paths.fail(
+            "Refused to %s %s" % (mode, stage),
+            mismatch[1],
+            "verify the %s repository and URL before approving" % label,
+        )
+    if not pr_sha or not _FULL_SHA_RE.match(pr_sha):
+        return None, paths.fail(
+            "Refused to %s %s" % (mode, stage),
+            "the %s head commit is unknown" % label,
+            "open %s and resolve its head commit before approving" % url,
+        )
+    return pr_sha.lower(), None
+
+
+def _check_shipping_commit_binding(ws, folder, stage, run, words, mode="pass"):
+    # type: (str, str, str, str, str, str) -> tuple
+    """Return (shipping_sha or None, refusal message or None) binding words to the shipping SHA."""
     root = paths.session_root(ws)
     head_sha = _git_rev_parse(root, "HEAD")
     ship_sha = None
+    content = ""
     ship_path = os.path.join(folder, "ship.md")
     if os.path.isfile(ship_path):
         try:
             with open(ship_path, encoding="utf-8", errors="replace") as handle:
-                content = handle.read()
+                content = handle.read().replace("\r\n", "\n").replace("\r", "\n")
         except OSError:
             content = ""
         found = [m.group(1).lower() for m in _SHIP_COMMIT_LINE.finditer(content)]
         if len(set(found)) > 1:
-            return paths.fail(
-                "Refused to pass %s" % stage,
+            return None, paths.fail(
+                "Refused to %s %s" % (mode, stage),
                 "ship.md names conflicting commits",
                 "keep one Commit line in ship.md, then approve its full SHA",
             )
         if found:
             ship_sha = _git_rev_parse(root, found[0] + "^{commit}")
             if ship_sha is None:
-                return paths.fail(
-                    "Refused to pass %s" % stage,
+                return None, paths.fail(
+                    "Refused to %s %s" % (mode, stage),
                     "ship.md commit %s was not found in git" % found[0],
                     "update ship.md to the shipping commit SHA",
                 )
-    if head_sha is not None and ship_sha is not None and head_sha != ship_sha:
-        return paths.fail(
-            "Refused to pass %s" % stage,
-            "ship.md commit %s does not match HEAD %s" % (ship_sha[:7], head_sha[:7]),
-            "update ship.md or check out the shipping commit before approving",
-        )
-    shipping_sha = head_sha or ship_sha
+    forge_sha, forge_refusal = _forge_shipping_sha(ws, content, stage, mode) if content else (None, None)
+    if forge_refusal is not None:
+        return None, forge_refusal
+    if forge_sha is not None:
+        if head_sha is not None and head_sha != forge_sha:
+            return None, paths.fail(
+                "Refused to %s %s" % (mode, stage),
+                "the shipping head commit %s does not match local HEAD %s" % (forge_sha[:7], head_sha[:7]),
+                "update the branch or pull/merge request so both point to the same commit",
+            )
+        if ship_sha is not None and ship_sha != forge_sha:
+            return None, paths.fail(
+                "Refused to %s %s" % (mode, stage),
+                "ship.md commit %s does not match shipping head %s" % (ship_sha[:7], forge_sha[:7]),
+                "update ship.md to match the shipping head commit before approving",
+            )
+        shipping_sha = forge_sha
+    else:
+        if head_sha is not None and ship_sha is not None and head_sha != ship_sha:
+            return None, paths.fail(
+                "Refused to %s %s" % (mode, stage),
+                "ship.md commit %s does not match HEAD %s" % (ship_sha[:7], head_sha[:7]),
+                "update ship.md or check out the shipping commit before approving",
+            )
+        shipping_sha = head_sha or ship_sha
     if shipping_sha is None:
-        return paths.fail(
-            "Refused to pass %s" % stage,
+        return None, paths.fail(
+            "Refused to %s %s" % (mode, stage),
             "cannot determine the shipping commit SHA",
-            "run inside the git repository with a commit before passing %s" % stage,
+            "run inside the git repository with a commit before %sing %s" % (mode, stage),
         )
     token_re = re.compile(r"(?<![0-9a-fA-F])" + re.escape(shipping_sha) + r"(?![0-9a-fA-F])", re.IGNORECASE)
     if not token_re.search(words):
-        return paths.fail(
-            "Refused to pass %s" % stage,
+        return None, paths.fail(
+            "Refused to %s %s" % (mode, stage),
             "approval words must include the full 40-character shipping SHA (%s)" % shipping_sha[:7],
-            _command(stage, run, "--pass", '"<reason> %s"' % shipping_sha),
+            _command(stage, run, "--" + mode, '"<reason> %s"' % shipping_sha),
         )
-    return None
+    return shipping_sha, None
 
 
 def scripts_for(ws, stage):
@@ -269,9 +336,9 @@ def _tamper_finding(ws, config, stage, run, mode):
         return ("[stops work] %s is not usable (%s). "
                 "Fix: remove %s and record each verdict again with ws check"
                 % (shown, problem, shlex.quote(bad_path)))
+    if mode in ("pass", "fail", "skip") and (stage, run) in tampered:
+        return None
     for bad_stage, bad_run in tampered:
-        if mode in ("pass", "fail", "skip") and bad_stage == stage and bad_run == run:
-            continue
         shown = "" if bad_run == runs.UNNAMED else " " + bad_run
         words = ["ws", "check", bad_stage] + ([] if bad_run == runs.UNNAMED else [bad_run])
         fix = "record it again with %s (or --fail \"<why>\")" % paths.command(words, "--pass", WORDS)
@@ -322,7 +389,8 @@ def _settle_locked(ws, stage, run, text, reopen, mode=None):
     folder = runs.run_folder(ws, stage, run)
     digests, _ = runs.read_verdicts(ws)
     tampered = runs.verdict_tampered(ws, stage, run, digests, config)
-    passed = runs.verdict(ws, stage, run) == "pass" and not tampered
+    passed = (runs.verdict(ws, stage, run) == "pass" and not tampered
+              and not runs.ship_pass_is_stale(ws, stage, run, config))
     if reopen and not passed:
         return _refuse("Nothing to reopen", "%s has no pass for this run" % stage,
                        _command(stage, run))
@@ -372,11 +440,14 @@ def run(ws, stage_arg, run_arg, mode, words, today):
         return code
     digests, _ = runs.read_verdicts(ws)
     tampered = runs.verdict_tampered(ws, stage, run, digests, config)
-    if runs.verdict(ws, stage, run) == "pass" and not tampered:
+    is_ship_stage = _is_software_review_stage(config, stage)
+    stale_ship = is_ship_stage and runs.ship_pass_is_stale(ws, stage, run, config)
+    if runs.verdict(ws, stage, run) == "pass" and not tampered and not stale_ship:
         return _refuse("This stage has passed", "a passed stage is locked",
                        _command(stage, run, "--reopen", WORDS))
     folder = runs.run_folder(ws, stage, run)
-    if mode in ("pass", "skip") and _is_software_review_stage(config, stage):
+    shipping_sha = None
+    if mode in ("pass", "skip") and is_ship_stage:
         if actor != "owner":
             sys.stderr.write(paths.fail(
                 "Refused to %s %s" % (mode, stage),
@@ -384,11 +455,10 @@ def run(ws, stage_arg, run_arg, mode, words, today):
                 "ask the owner to run %s in their terminal" % _command(stage, run, "--" + mode, WORDS),
             ) + "\n")
             return 2
-        if mode == "pass":
-            binding_refusal = _check_shipping_commit_binding(ws, folder, stage, run, words)
-            if binding_refusal is not None:
-                sys.stderr.write(binding_refusal + "\n")
-                return 2
+        shipping_sha, binding_refusal = _check_shipping_commit_binding(ws, folder, stage, run, words, mode)
+        if binding_refusal is not None:
+            sys.stderr.write(binding_refusal + "\n")
+            return 2
     # An invalid or tampered verdict is not a pass: the owner's flag may record it again even with
     # no other file. A script check still needs work to check.
     rewrite = mode is not None and (runs.verdict(ws, stage, run) == "bad" or tampered)
@@ -403,9 +473,18 @@ def run(ws, stage_arg, run_arg, mode, words, today):
         if not scripts:
             return _refuse("No check script for %s" % stage, "a person decides this stage",
                            _command(stage, run, "--pass", WORDS))
+        head_before = _git_rev_parse(paths.session_root(ws), "HEAD") if is_ship_stage else None
         line1, line2, person = _from_scripts(ws, scripts, folder, day)
         if person is not None and line1 == "pass":
             return _refuse("%s needs a person" % stage, person, _command(stage, run, "--pass", WORDS))
+        if is_ship_stage and line1 == "pass":
+            head_after = _git_rev_parse(paths.session_root(ws), "HEAD")
+            if head_before != head_after:
+                return _refuse("HEAD changed while checking %s" % stage,
+                               "local HEAD moved during the check",
+                               _command(stage, run))
+            if head_after is not None:
+                line2 += " | commit: %s" % head_after
     else:
         line1 = runs.FAIL_PREFIX + words if mode == "fail" else "pass"
         if mode == "skip":
@@ -413,6 +492,8 @@ def run(ws, stage_arg, run_arg, mode, words, today):
         else:
             who = actor
         line2 = '%s | %s | "%s"' % (who, day, words)
+        if is_ship_stage and line1 == "pass" and shipping_sha is not None:
+            line2 += " | commit: %s" % shipping_sha
     refused = _settle(ws, stage, run, "%s\n%s\n" % (line1, line2), False, again, mode)
     if refused:
         return refused

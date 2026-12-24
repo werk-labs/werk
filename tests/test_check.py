@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import unittest
@@ -12,7 +13,7 @@ from unittest import mock
 
 from helpers import LAYOUTS, TmpCase, make_tmp, make_workspace, run_ws, run_ws_as_owner
 
-from werk import brief, check, paths
+from werk import brief, check, paths, runs
 
 DAY = datetime.date(2026, 12, 13)
 DATE = r"\d{4}-\d{2}-\d{2}"
@@ -602,13 +603,11 @@ class NowAfterCheckTest(TmpCase):
                 yield
                 held.pop()
 
+        from helpers import _AGENT_VARS
         seen = []
         fake_stdin = mock.Mock()
         fake_stdin.isatty.return_value = True
-        clean = {k: v for k, v in os.environ.items()
-                 if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX",
-                              "CODEX_THREAD_ID", "CODEX_CI", "ANTIGRAVITY_AGENT",
-                              "GROK_BUILD", "CURSOR_AGENT", "AI_AGENT")}
+        clean = {k: v for k, v in os.environ.items() if k not in _AGENT_VARS}
         with mock.patch.dict(os.environ, clean, clear=True), \
                 mock.patch.object(check.sys, "stdin", fake_stdin), \
                 mock.patch.object(paths, "locked", tracking), \
@@ -717,12 +716,10 @@ class OwnerGuardAndProxyTest(TmpCase):
         put(cfg_path, json.dumps(cfg, indent=2) + "\n")
 
     def _call(self, mode, words="ok", isatty=False, env=None):
+        from helpers import _AGENT_VARS
         fake_stdin = mock.Mock()
         fake_stdin.isatty.return_value = isatty
-        clean = {k: v for k, v in os.environ.items()
-                 if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX",
-                              "CODEX_THREAD_ID", "CODEX_CI", "ANTIGRAVITY_AGENT",
-                              "GROK_BUILD", "CURSOR_AGENT", "AI_AGENT")}
+        clean = {k: v for k, v in os.environ.items() if k not in _AGENT_VARS}
         if env:
             clean.update(env)
         out, err = io.StringIO(), io.StringIO()
@@ -775,11 +772,80 @@ class OwnerGuardAndProxyTest(TmpCase):
         self.assertEqual(line2, 'ci-bot | 2026-12-13 | "fix it"')
 
     def test_owner_proxy_rejects_impersonation_and_pipe_injection(self):
+        from helpers import _AGENT_VARS
+        fake_stdin = mock.Mock()
+        fake_stdin.isatty.return_value = False
+        clean = {k: v for k, v in os.environ.items() if k not in _AGENT_VARS}
         for bad in ("the owner", "owner", "the-owner", "bot|fake", "bot | 2026-01-01 | x"):
-            with self.subTest(bad=bad):
-                actor, refusal = check._actor_for_mode({"owner_proxy": bad}, "skip")
-                self.assertIsNone(actor, repr(bad))
-                self.assertIsNotNone(refusal, repr(bad))
+            for env in ({}, {"CLAUDECODE": "1"}):
+                with self.subTest(bad=bad, env=env):
+                    with mock.patch.dict(os.environ, dict(clean, **env), clear=True), \
+                            mock.patch.object(check.sys, "stdin", fake_stdin):
+                        actor, refusal = check._actor_for_mode({"owner_proxy": bad}, "skip")
+                    self.assertIsNone(actor, repr(bad))
+                    self.assertIsNotNone(refusal, repr(bad))
+
+    def test_harness_env_detection_and_inherited_markers(self):
+        self._set_proxy(False)
+        for env in ({"WERK_HARNESS": "antigravity"}, {"PLUGIN_ROOT": "/tmp/plugin"}):
+            with self.subTest(env=env):
+                code, _, err = self._call("pass", words="try", isatty=True, env=env)
+                self.assertEqual(code, 2, err)
+        # Explicit WERK_HARNESS wins over inherited CLAUDECODE
+        self._set_proxy(True)
+        code, _, err = self._call("pass", words="ok", isatty=True,
+                                  env={"CLAUDECODE": "1", "WERK_HARNESS": "codex"})
+        self.assertEqual(code, 0, err)
+        self.assertTrue(read(os.path.join(self.run_dir, "check.md")).splitlines()[1].startswith("codex | "))
+        # Inherited markers from two agents without WERK_HARNESS do not misattribute to claude-code
+        check_file = os.path.join(self.run_dir, "check.md")
+        os.chmod(check_file, 0o644)
+        os.remove(check_file)
+        code, _, err = self._call("pass", words="ok", isatty=True,
+                                  env={"CLAUDECODE": "1", "CODEX_THREAD_ID": "t-1"})
+        self.assertEqual(code, 0, err)
+        line2 = read(check_file).splitlines()[1]
+        self.assertTrue(line2.startswith("agent | "), line2)
+        self.assertNotIn("claude-code", line2)
+
+    def test_digest_recovery_does_not_deadlock_with_two_stages(self):
+        plan_dir = os.path.join(self.ws, "stages", "02_plan", "output", "alpha")
+        put(os.path.join(plan_dir, "plan.md"), "the plan\n")
+        cfg_path = os.path.join(self.ws, "_meta", "workspace.json")
+        cfg = json.loads(read(cfg_path))
+        cfg["created_with"] = "1.1.0"
+        put(cfg_path, json.dumps(cfg, indent=2) + "\n")
+        self.assertEqual(self._call("pass", words="spec ok", isatty=True)[0], 0)
+        fake_stdin = mock.Mock()
+        fake_stdin.isatty.return_value = True
+        from helpers import _AGENT_VARS
+        clean = {k: v for k, v in os.environ.items() if k not in _AGENT_VARS}
+        with mock.patch.dict(os.environ, clean, clear=True), \
+                mock.patch.object(check.sys, "stdin", fake_stdin), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(check.run(self.ws, "02_plan", "alpha", "pass", "plan ok", DAY), 0)
+        # Simulate removing a corrupt digest file
+        os.remove(os.path.join(self.ws, "_meta", "verdicts", "alpha.json"))
+        # Ordinary script check stays blocked
+        put(os.path.join(self.ws, "_tools", "checks", "01_spec", "ok.py"), script('print("ok")'))
+        with mock.patch.dict(os.environ, clean, clear=True), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(check.run(self.ws, "01_spec", "alpha", None, None, DAY), 2)
+        # Targeted owner repair on first stage succeeds
+        code, _, err = self._call("pass", words="repaired spec", isatty=True)
+        self.assertEqual(code, 0, err)
+        # Script check still blocked because 02_plan lacks its digest
+        with mock.patch.dict(os.environ, clean, clear=True), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(check.run(self.ws, "01_spec", "alpha", None, None, DAY), 2)
+        # Targeted owner repair on second stage succeeds
+        err_buf = io.StringIO()
+        with mock.patch.dict(os.environ, clean, clear=True), \
+                mock.patch.object(check.sys, "stdin", fake_stdin), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf):
+            code = check.run(self.ws, "02_plan", "alpha", "pass", "repaired plan", DAY)
+        self.assertEqual(code, 0, err_buf.getvalue())
+        self.assertEqual(runs.tampered_verdicts_detail(self.ws, cfg)[0], [])
 
     def test_ai_agent_env_sanitizes_impersonation_and_pipe(self):
         self._set_proxy(True)
@@ -820,12 +886,10 @@ class OwnerGuardAndProxyTest(TmpCase):
         put(os.path.join(ship_dir, "ship.md"), "Commit: %s\n" % sha)
 
         def call_ship(mode, words, isatty=True, env=None):
+            from helpers import _AGENT_VARS
             fake_stdin = mock.Mock()
             fake_stdin.isatty.return_value = isatty
-            clean = {k: v for k, v in os.environ.items()
-                     if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX",
-                                  "CODEX_THREAD_ID", "CODEX_CI", "ANTIGRAVITY_AGENT",
-                                  "GROK_BUILD", "CURSOR_AGENT", "AI_AGENT")}
+            clean = {k: v for k, v in os.environ.items() if k not in _AGENT_VARS}
             if env:
                 clean.update(env)
             out, err = io.StringIO(), io.StringIO()
@@ -834,12 +898,14 @@ class OwnerGuardAndProxyTest(TmpCase):
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 return check.run(ws, "05_ship", "alpha", mode, words, DAY), out.getvalue(), err.getvalue()
 
-        code, _, err = call_ship("pass", "ok")
-        self.assertEqual(code, 2, err)
-        self.assertIn(sha[:7], err)
-        code, _, err = call_ship("pass", "approved " + sha[:7])
-        self.assertEqual(code, 2, err)
-        self.assertFalse(os.path.exists(os.path.join(ship_dir, "check.md")))
+        for mode in ("pass", "skip"):
+            with self.subTest(mode=mode):
+                code, _, err = call_ship(mode, "ok")
+                self.assertEqual(code, 2, err)
+                self.assertIn(sha[:7], err)
+                code, _, err = call_ship(mode, "approved " + sha[:7])
+                self.assertEqual(code, 2, err)
+                self.assertFalse(os.path.exists(os.path.join(ship_dir, "check.md")))
 
         # Enabled proxy must not bypass 05_ship with --pass or --skip even with full SHA
         cfg["owner_proxy"] = "ci-bot"
@@ -857,11 +923,71 @@ class OwnerGuardAndProxyTest(TmpCase):
         self.assertEqual(code, 2, err)
         self.assertIn("does not match", err)
 
-        # Matching full SHA with real owner passes
+        # For a PR, verify the PR head commit instead of assuming local HEAD is the shipping commit
+        pr_url = "https://github.com/acme/shop/pull/12"
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/acme/shop.git"],
+                       cwd=root, check=True, capture_output=True)
+        put(os.path.join(ship_dir, "ship.md"), "Pull request: %s\n" % pr_url)
+        stale_pr = json.dumps({
+            "state": "OPEN", "url": pr_url, "comments": [],
+            "headRefName": "main", "headRefOid": other_sha,
+        })
+        real_run = subprocess.run
+        def fake_gh_run(cmd, *args, **kwargs):
+            if cmd and os.path.basename(cmd[0]).startswith("gh"):
+                return subprocess.CompletedProcess(cmd, 0, stale_pr, "")
+            return real_run(cmd, *args, **kwargs)
+        with mock.patch("shutil.which", side_effect=lambda name: "/fake/gh" if name == "gh" else shutil.which(name)), \
+                mock.patch("subprocess.run", side_effect=fake_gh_run):
+            code, _, err = call_ship("pass", "approved " + sha)
+            self.assertEqual(code, 2, err)
+            self.assertFalse(os.path.exists(os.path.join(ship_dir, "check.md")))
+            code, _, err = call_ship("skip", "skipping " + sha)
+            self.assertEqual(code, 2, err)
+            self.assertFalse(os.path.exists(os.path.join(ship_dir, "check.md")))
+
+        # Matching full SHA with real owner passes (for both --skip and --pass)
         put(os.path.join(ship_dir, "ship.md"), "Commit: %s\n" % sha)
         code, _, err = call_ship("pass", "approved risky item for " + sha)
         self.assertEqual(code, 0, err)
         self.assertIn(sha, read(os.path.join(ship_dir, "check.md")))
+
+    def test_ship_pass_records_sha_and_invalidates_when_head_changes(self):
+        ws, root, _ = make_workspace("nested", stages=("01_spec", "05_ship"))
+        cfg_path = os.path.join(ws, "_meta", "workspace.json")
+        cfg = json.loads(read(cfg_path))
+        cfg["kit"] = "software"
+        put(cfg_path, json.dumps(cfg, indent=2) + "\n")
+        subprocess.run(["git", "switch", "-q", "-c", "feat/alpha"], cwd=root, check=True)
+        subprocess.run(["git", "commit", "--allow-empty", "-q", "-m", "v1"], cwd=root, check=True)
+        sha1 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True,
+                              text=True).stdout.strip()
+        ship_dir = os.path.join(ws, "stages", "05_ship", "output", "alpha")
+        os.makedirs(os.path.join(ws, "stages", "01_spec", "output", "alpha"), exist_ok=True)
+        put(os.path.join(ship_dir, "ship.md"), "Commit: %s\n" % sha1)
+        # Workspace override script simulates 05_ship passing on sha1, then failing on sha2
+        state_file = os.path.join(root, "script_exit.txt")
+        put(state_file, "0\n")
+        put(os.path.join(ws, "_tools", "checks", "05_ship", "kit.py"),
+            script('import sys; code = int(open(%r).read().strip()); print("ok" if code == 0 else "stale"); sys.exit(code)' % state_file))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = check.run(ws, "05_ship", "alpha", None, None, DAY)
+        self.assertEqual(code, 0)
+        self.assertIn(sha1, read(os.path.join(ship_dir, "check.md")))
+        self.assertTrue(runs.is_finished(ws, "alpha"))
+        # Same HEAD stays locked
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf):
+            self.assertEqual(check.run(ws, "05_ship", "alpha", None, None, DAY), 2)
+        self.assertIn("This stage has passed", err_buf.getvalue())
+        # Moving HEAD on the same branch invalidates the stale pass and allows rerunning
+        subprocess.run(["git", "commit", "--allow-empty", "-q", "-m", "v2"], cwd=root, check=True)
+        self.assertFalse(runs.is_finished(ws, "alpha"))
+        put(state_file, "1\n")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = check.run(ws, "05_ship", "alpha", None, None, DAY)
+        self.assertEqual(code, 1)
+        self.assertTrue(read(os.path.join(ship_dir, "check.md")).startswith("fail: stale\n"))
 
     def test_run_ws_as_owner_windows_simulated_tty(self):
         from helpers import _run_ws_simulated_tty

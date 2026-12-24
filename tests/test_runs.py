@@ -418,21 +418,36 @@ class VerdictDigestPerRunTest(TmpCase):
         self.assertIn("beta.json", problem)
 
     def test_per_run_file_rejects_conflicting_duplicate_entry(self):
-        import json
-
         ws, _, _ = make_workspace("root")
-        long_run = "a" * 251
         vdir = os.path.join(ws, "_meta", "verdicts")
         os.makedirs(vdir, exist_ok=True)
-        key = "stages/01_spec/output/%s/check.md" % long_run
-        expected = os.path.basename(runs.verdict_file(ws, long_run))
-        with open(os.path.join(vdir, expected), "w", encoding="utf-8") as handle:
-            json.dump({key: "1111"}, handle)
+        key = "stages/01_spec/output/alpha/check.md"
         with open(os.path.join(vdir, "alpha.json"), "w", encoding="utf-8") as handle:
-            json.dump({key: "2222"}, handle)
+            handle.write('{"%s": "1111", "%s": "2222"}\n' % (key, key))
         digests, problem = runs.read_verdicts(ws)
         self.assertIsNone(digests)
         self.assertIsNotNone(problem)
+        self.assertIn("duplicate", problem.lower())
+
+        os.remove(os.path.join(vdir, "alpha.json"))
+        legacy = os.path.join(ws, "_meta", "verdicts.json")
+        with open(legacy, "w", encoding="utf-8") as handle:
+            handle.write('{"%s": "1111", "%s": "2222"}\n' % (key, key))
+        digests, problem = runs.read_verdicts(ws)
+        self.assertIsNone(digests)
+        self.assertIsNotNone(problem)
+        self.assertIn("duplicate", problem.lower())
+
+    def test_digest_file_rejects_lone_surrogate_key_without_crashing(self):
+        ws, _, _ = make_workspace("root")
+        vdir = os.path.join(ws, "_meta", "verdicts")
+        os.makedirs(vdir, exist_ok=True)
+        with open(os.path.join(vdir, "alpha.json"), "w", encoding="utf-8") as handle:
+            handle.write('{"stages/01_spec/output/\\ud800/check.md": "deadbeef"}\n')
+        digests, problem, bad_path = runs.read_verdicts_detail(ws)
+        self.assertIsNone(digests)
+        self.assertIsNotNone(problem)
+        self.assertEqual(bad_path, "_meta/verdicts/alpha.json")
 
     def test_long_valid_run_name_uses_hashed_verdict_file(self):
         ws, _, _ = make_workspace("root")

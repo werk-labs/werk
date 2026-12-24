@@ -173,9 +173,24 @@ def _verdict_filename(run):
     return ".run-" + hashlib.sha256(run.encode("utf-8")).hexdigest()[:16] + ".json"
 
 
+_FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_VERDICT_COMMIT_RE = re.compile(r"\|\s*commit:\s*([0-9a-fA-F]{40})\b", re.IGNORECASE)
+
+
+def _is_utf8_safe(text):
+    # type: (str) -> bool
+    try:
+        text.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 def _key_run(key):
     # type: (str) -> Optional[tuple]
     """(stage, run) for a valid verdict key, or None."""
+    if not isinstance(key, str) or not _is_utf8_safe(key):
+        return None
     match = _VERDICT_KEY_RUN_RE.fullmatch(key)
     if match:
         stage, run = match.group(1), match.group(2)
@@ -204,13 +219,22 @@ def _read_verdict_file(path):
     except (OSError, UnicodeDecodeError) as error:
         return None, type(error).__name__
     try:
-        data = json.loads(text)
+        data = json.loads(text, object_pairs_hook=paths.no_duplicate_keys)
     except json.JSONDecodeError as error:
         return None, "not valid JSON (line %d)" % error.lineno
+    except paths.DuplicateKeyError as error:
+        return None, str(error)
     except (ValueError, RecursionError) as error:
         return None, type(error).__name__
-    if not isinstance(data, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
+    if not isinstance(data, dict):
         return None, "must be a JSON object of strings"
+    for key, value in data.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            return None, "must be a JSON object of strings"
+        if not _is_utf8_safe(key):
+            return None, "invalid verdict key %s" % ascii(key)
+        if not _is_utf8_safe(value):
+            return None, "invalid entry value for %s" % ascii(key)
     return data, None
 
 
@@ -251,7 +275,8 @@ def read_verdicts_detail(ws):
             for key in data:
                 parsed = _key_run(key)
                 if parsed is None:
-                    return None, "invalid verdict key %s" % key, file_rel
+                    shown_key = key if _is_utf8_safe(key) else ascii(key)
+                    return None, "invalid verdict key %s" % shown_key, file_rel
                 _, key_run = parsed
                 if _verdict_filename(key_run) != name:
                     return None, "entry for run %r does not belong in this file" % (key_run,), file_rel
@@ -385,10 +410,69 @@ def out_of_order(ws, run):
     return problems
 
 
-def is_finished(ws, run):
-    # type: (str, str) -> bool
+def _head_sha(folder):
+    # type: (str) -> Optional[str]
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=folder, capture_output=True, text=True, errors="replace", timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    sha = result.stdout.strip().lower()
+    return sha if _FULL_SHA_RE.match(sha) else None
+
+
+def recorded_ship_commit(ws, stage, run):
+    # type: (str, str, str) -> Optional[str]
+    """Full 40-char commit SHA recorded on line 2 of check.md, or None."""
+    path = os.path.join(run_folder(ws, stage, run), CHECK_FILE)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            handle.readline()
+            line2 = handle.readline()
+    except OSError:
+        return None
+    match = _VERDICT_COMMIT_RE.search(line2)
+    return match.group(1).lower() if match else None
+
+
+def ship_pass_is_stale(ws, stage, run, config=None, require_branch_match=False):
+    # type: (str, str, str, Optional[dict], bool) -> bool
+    """True when a software review-stage pass does not match the current local HEAD."""
+    from werk import kitfile
+
+    config = paths.load_config(ws) if config is None else config
+    if config.get("kit") != "software":
+        return False
+    try:
+        review_stage = kitfile.load("software").get("review_stage", "05_ship")
+    except (paths.KitError, OSError):
+        review_stage = "05_ship"
+    if stage != review_stage or verdict(ws, stage, run) != "pass":
+        return False
+    root = paths.session_root(ws)
+    if require_branch_match:
+        branch = _branch(root)
+        if branch is None or branch_slug(branch) != run:
+            return False
+    head = _head_sha(root)
+    if head is None:
+        return False
+    recorded = recorded_ship_commit(ws, stage, run)
+    return recorded != head
+
+
+def is_finished(ws, run, config=None):
+    # type: (str, str, Optional[dict]) -> bool
     found = stages(ws)
-    return bool(found) and verdict(ws, found[-1], run) == "pass"
+    if not found or verdict(ws, found[-1], run) != "pass":
+        return False
+    return not ship_pass_is_stale(ws, found[-1], run, config=config, require_branch_match=True)
 
 
 def _branch(folder):

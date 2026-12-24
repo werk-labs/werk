@@ -83,6 +83,86 @@ class LockError(Exception):
     """The workspace lock was demanded and could not be taken."""
 
 
+class DuplicateKeyError(ValueError):
+    """A JSON object contained the same key more than once."""
+
+
+def no_duplicate_keys(pairs):
+    # type: (list) -> dict
+    """json object_pairs_hook that rejects duplicate keys inside a single JSON object."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise DuplicateKeyError("duplicate key %s" % ascii(key))
+        result[key] = value
+    return result
+
+
+_AGENT_ENV_VARS = (
+    ("CODEX_SANDBOX", "codex"),
+    ("CODEX_THREAD_ID", "codex"),
+    ("CODEX_CI", "codex"),
+    ("CODEX_PLUGIN_ROOT", "codex"),
+    ("ANTIGRAVITY_AGENT", "antigravity"),
+    ("GROK_BUILD", "grok-build"),
+    ("GROK_PLUGIN_ROOT", "grok-build"),
+    ("CURSOR_AGENT", "cursor"),
+    ("CLAUDECODE", "claude-code"),
+    ("CLAUDE_CODE_ENTRYPOINT", "claude-code"),
+    ("CLAUDE_PLUGIN_ROOT", "claude-code"),
+    ("AI_AGENT", "agent"),
+)
+
+
+def _truthy_env(name):
+    # type: (str) -> str
+    value = os.environ.get(name, "").strip()
+    return value if value and value.lower() not in ("0", "false") else ""
+
+
+def is_antigravity_env():
+    # type: () -> bool
+    """True when environment markers identify an Antigravity session."""
+    if os.environ.get("WERK_HARNESS", "").strip().lower() == "antigravity":
+        return True
+    return bool(os.environ.get("PLUGIN_ROOT", "").strip()
+                and not os.environ.get("CLAUDE_PLUGIN_ROOT", "").strip())
+
+
+def detect_agent_env():
+    # type: () -> tuple
+    """(env_var_desc, agent_name) if inside an agent shell, else (None, None).
+
+    Explicit WERK_HARNESS wins over inherited markers. When multiple distinct agent
+    families are present without WERK_HARNESS, reports "agent" instead of guessing.
+    """
+    explicit = _truthy_env("WERK_HARNESS")
+    if explicit:
+        normalized = explicit.lower().replace("_", "-")
+        name = normalized if is_valid_proxy_name(normalized) else "agent"
+        return "WERK_HARNESS", name
+    matches = []
+    if os.environ.get("PLUGIN_ROOT", "").strip() and not os.environ.get("CLAUDE_PLUGIN_ROOT", "").strip():
+        matches.append(("PLUGIN_ROOT", "antigravity"))
+    for var, default_name in _AGENT_ENV_VARS:
+        value = _truthy_env(var)
+        if not value:
+            continue
+        if var == "AI_AGENT" and is_valid_proxy_name(value):
+            matches.append((var, value))
+        else:
+            matches.append((var, default_name))
+    if not matches:
+        return None, None
+    families = []
+    for _, name in matches:
+        if name not in families:
+            families.append(name)
+    if len(families) > 1:
+        return ", ".join(var for var, _ in matches), "agent"
+    return matches[0]
+
+
 def is_relative_path(entry):
     # type: (object) -> bool
     """A non-empty relative path as a string, with no empty or ".." part (one trailing / allowed)."""
@@ -159,9 +239,11 @@ def _read_config(ws):
     if not text.strip():
         return None, "_meta/workspace.json is empty"
     try:
-        data = json.loads(text)
+        data = json.loads(text, object_pairs_hook=no_duplicate_keys)
     except json.JSONDecodeError as error:
         return None, "_meta/workspace.json is not valid JSON (line %d)" % error.lineno
+    except DuplicateKeyError as error:
+        return None, "_meta/workspace.json is not usable (%s)" % error
     except (ValueError, RecursionError) as error:
         return None, "_meta/workspace.json cannot be parsed (%s)" % type(error).__name__
     if not isinstance(data, dict):
