@@ -29,14 +29,14 @@ Without gh or glab:
 With glab:
 1. Push the branch with `git push -u "<remote>" HEAD`.
 2. Open the merge request against the base branch with `glab mr create --target-branch "<base branch>" --source-branch "<branch>"`. Its body holds the checks table from `verify.md`: each command as pass, fail or skipped.
-3. Post the reviewer's comment (with `Reviewed commit: <full 40-character SHA>`) to the merge request with `glab mr note "<merge request link>" --message "<comment>"`.
+3. Save the reviewer's comment (with `Reviewed commit: <full 40-character SHA>`) to `<workspace>/_review/<branch slug>.md` and post it through stdin: `glab mr note "<merge request link>" < "<workspace>/_review/<branch slug>.md"`.
 4. Write `ship.md` with the merge request link, `https://gitlab.com/<group>/<project>/-/merge_requests/<n>`.
 5. Run `ws check 05_ship <run>`. If it says a person decides, start /werk:review.
 6. Go on only when the first line of `check.md` is `pass`. On `fail: <why>`, fix what it names and run `ws check 05_ship <run>` again; a fail is replaced, only a pass is locked.
 7. Do not push `ship.md` or the verdict onto the reviewed branch before merge; keep them outside the reviewed branch, or get a fresh review for any new head commit before merging. The owner merges the reviewed commit (unless `_meta/workspace.json` sets `"merge": "agent-after-green"` and every check is green, in which case the agent may merge it).
 
 Plain commit on the default branch:
-1. Land the reviewed commit on the default branch (and push it when a remote exists, so the remote default ref includes it).
+1. Get the review before landing on the default branch (see `_shared/review.md`, using the pre-landing base, including when there is no remote). Then land the reviewed commit on the default branch without amending it (and push it when a remote exists, so the remote default ref includes it).
 2. Write `ship.md` with `Commit: <full 40-character SHA>` as shipping metadata, followed by the full review comment containing its own `Reviewed commit: <full 40-character SHA>` line and ending with `Risky: none` (or `Risky: <N> items`).
 3. Run `ws check 05_ship <run>`. If it says a person decides, start /werk:review.
 4. Go on only when the first line of `check.md` is `pass`. On `fail: <why>`, fix what it names and run `ws check 05_ship <run>` again; a fail is replaced, only a pass is locked.

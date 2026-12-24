@@ -97,16 +97,33 @@ class SoftwareKitDataTest(unittest.TestCase):
         self.assertIn("With glab", text)
         self.assertIn("Plain commit", text)
         self.assertIn("Reviewed commit:", text)
-        without_list = text[without:text.index("With gh")]
-        with_list = text[text.index("With gh"):text.index("## Outputs")]
-        for steps in (without_list, with_list):
-            gate = steps.index("only when the first line of `check.md` is `pass`")
-            self.assertLess(steps.index("ws check 05_ship <run>"), gate)
-            self.assertLess(gate, steps.index("On `fail: <why>`, fix what it names"))
+        without_list = text[without:text.index("With glab:")]
+        glab_list = text[text.index("With glab:"):text.index("Plain commit on the default branch:")]
+        plain_list = text[text.index("Plain commit on the default branch:"):text.index("With gh:")]
+        gh_list = text[text.index("With gh:"):text.index("## Outputs")]
+        for name, steps in (("without", without_list), ("glab", glab_list), ("plain", plain_list), ("gh", gh_list)):
+            with self.subTest(path=name):
+                gate = steps.index("only when the first line of `check.md` is `pass`")
+                self.assertLess(steps.index("ws check 05_ship <run>"), gate)
+                self.assertLess(gate, steps.index("On `fail: <why>`, fix what it names"))
+                if name != "plain":
+                    self.assertLess(gate, steps.index("merges"))
         self.assertIn("fresh review", text)
         self.assertIn("outside the reviewed branch", text)
-        self.assertLess(without_list.index("/werk:review"), len(without_list))
+        without_gate = without_list.index("only when the first line of `check.md` is `pass`")
+        self.assertLess(without_list.index("/werk:review"), without_gate)
         self.assertIn("base branch", without_list)
+        # glab posts from the temporary review file via stdin, never inside double quotes
+        self.assertNotIn('--message "<comment>"', glab_list)
+        self.assertIn('< "<workspace>/_review/<branch slug>.md"', glab_list)
+        # plain commit keeps shipping metadata separate and reviews before landing
+        self.assertIn("Commit: <full 40-character SHA>", plain_list)
+        self.assertIn("Reviewed commit: <full 40-character SHA>", plain_list)
+        self.assertIn("Risky: none", plain_list)
+        self.assertIn("before landing", plain_list.lower())
+        # lanes.md exempts shipping bookkeeping from the reviewed branch rule
+        lanes = read("shared", "lanes.md")
+        self.assertIn("shipping bookkeeping", lanes)
 
     def test_review_files_stay_in_the_workspace(self):
         self.assertEqual(kit_json()["rendered"], ["_review/"])
@@ -152,7 +169,10 @@ class SoftwareKitDataTest(unittest.TestCase):
         self.assertIn("Risky: <N> items", text)
         self.assertIn("Reviewed commit: <full 40-character SHA>", text)
         self.assertIn("glab", text)
+        self.assertIn('< "<workspace>/_review/<branch slug>.md"', text)
         self.assertIn("plain commit", text.lower())
+        self.assertIn("pre-landing base", text.lower())
+        self.assertIn("no remote", text.lower())
         self.assertIn('gh pr comment "<pull request link>" --body-file "<workspace>/_review/<branch slug>.md"', text)
         self.assertNotIn("<number>", text)
         self.assertIn("The remote is `origin`; with no `origin`, the first remote in `git remote -v`.", text)
@@ -298,16 +318,6 @@ class SoftwareKitDataTest(unittest.TestCase):
 PLAN = os.path.join(KIT, "plan.json")
 URL = "https://github.com/example/app/pull/1"
 FAKE_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
-FAKE_GH = """#!/bin/sh
-if [ "$#" -ne 5 ] || [ "$1" != pr ] || [ "$2" != view ] || [ "$3" != "%s" ] \\
-   || [ "$4" != --json ] || [ "$5" != state,comments,headRefName,headRefOid ]; then
-  echo "fake gh: unexpected arguments: $*" >&2
-  exit 97
-fi
-cat <<'EOF'
-{"state": "OPEN", "comments": [{"body": "Matches spec: yes\\nCommit: %s\\n\\nRisky: none"}], "headRefName": "%s", "headRefOid": "%s"}
-EOF
-""" % (URL, FAKE_SHA, "feat/sample", FAKE_SHA)
 BAD_REASONS = {
     "01_spec": "fail: spec.md: a criterion is not written as - AC<n>: <text>",
     "02_plan": "fail: plan.md: step 2 names no file",
@@ -619,11 +629,22 @@ class SoftwareKitTest(TmpCase):
 
     def test_ship_contract_follows_merge_policy(self):
         text = contract("05_ship")
-        self.assertRegex(
-            text,
-            r'only when `_meta/workspace\.json` sets `"merge": "agent-after-green"` and every check is green',
+        process = text[text.index("## Process"):text.index("Without gh or glab:")]
+        self.assertIn(
+            'only when `_meta/workspace.json` sets `"merge": "agent-after-green"` and every check is green',
+            process,
         )
-        self.assertIn("leave merging to the owner", text)
+        self.assertIn("leave merging to the owner", process)
+        sections = {
+            "without": text[text.index("Without gh or glab:"):text.index("With glab:")],
+            "glab": text[text.index("With glab:"):text.index("Plain commit on the default branch:")],
+            "gh": text[text.index("With gh:"):text.index("## Outputs")],
+        }
+        for name, body in sections.items():
+            with self.subTest(path=name):
+                gate = body.index("only when the first line of `check.md` is `pass`")
+                policy = body.index('unless `_meta/workspace.json` sets `"merge": "agent-after-green"` and every check is green')
+                self.assertLess(gate, policy)
 
 
 if __name__ == "__main__":

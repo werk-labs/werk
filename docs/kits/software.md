@@ -67,7 +67,7 @@ The five stages are fixed. A plan that drops or renames one is refused. A check 
 - `02_plan`: Break the spec into ordered steps, each naming the files it touches. The check wants each numbered step under `## Steps` in `plan.md` to name a file in backticks. (check: script)
 - `03_build`: Carry out the plan step by step on the feature branch, with a commit after each step. The check runs every command of `_shared/checks.md` in the session root. Each must exit 0. (check: script)
 - `04_verify`: Run the project's checks and give evidence for every acceptance criterion. The check wants a line of evidence under `## Evidence` in `verify.md` for every criterion of the spec. (check: script)
-- `05_ship`: Open the pull request with the checks table and the review comment. The check reads the pull request named in `ship.md` through `gh`. It must be this branch's, open or merged, and hold the review comment. When `gh` cannot read it, a person decides. (check: script)
+- `05_ship`: Open the pull request or merge request, or land a reviewed commit on the default branch, with the checks table and the review comment. The check verifies the GitHub pull request (`gh`), GitLab merge request (`glab`), or plain commit on the default branch named in `ship.md`. It must match this repository, branch and HEAD, open or merged, and hold a clean review comment naming the exact reviewed commit. When the CLI cannot read it or the host is unknown, a person decides. (check: script)
 
 ## Hard rules
 
@@ -99,5 +99,5 @@ The kit ships no script for the `_tools` folder and protects no folder.
 
 - It needs a git repository. Without one, `/werk:new` offers `git init` after your yes, or the blank kit.
 - `ws` itself never opens a network connection.
-- The kit's `05_ship` check script runs `gh`, so that one check uses the network. Without `gh`, or when `gh` cannot read the pull request, the stage is a check for a person.
+- The kit's `05_ship` check script runs `gh` for GitHub pull requests or `glab` for GitLab merge requests, so those checks use the network. Plain commits are checked locally with `git`. Without the CLI, or when it cannot read the target or the host is unknown, the stage is a check for a person.
 - In the software kit, `_shared/checks.md` is code too: the build check runs every command in it with `sh` and the person's rights, in both lanes the agent runs them too, and they may use the network. Read a change to that table like code.
