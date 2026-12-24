@@ -38,7 +38,7 @@ class SoftwareKitDataTest(unittest.TestCase):
         self.assertEqual(kitfile.problems(paths.load_kit("software"), "software"), [])
         kit = kitfile.load("software")
         self.assertEqual(kit["run_word"], "change")
-        self.assertEqual(kit["review_artifact"], "the pull request")
+        self.assertEqual(kit["review_artifact"], "the pull request, merge request, or shipped commit")
         self.assertEqual(len(kit["questions"]), 2)
         self.assertEqual(len(kit["hard_rules"]), 2)
         self.assertIn("[_shared/lanes.md](_shared/lanes.md)", kit["hard_rules"][1])
@@ -93,18 +93,19 @@ class SoftwareKitDataTest(unittest.TestCase):
         self.assertIn('gh pr comment "<pull request link>" --body-file', text)
         self.assertNotIn("<number>", text)
         self.assertIn("`_shared/review.md`", text)
-        last = ('Commit `ship.md` and the verdict, push them, then the owner merges the pull request '
-                '(unless `_meta/workspace.json` sets `"merge": "agent-after-green"` and every check is green, '
-                'in which case the agent may merge it).')
+        self.assertNotIn("Commit `ship.md` and the verdict, push them, then the owner merges", text)
+        self.assertIn("With glab", text)
+        self.assertIn("Plain commit", text)
+        self.assertIn("Reviewed commit:", text)
         without_list = text[without:text.index("With gh")]
         with_list = text[text.index("With gh"):text.index("## Outputs")]
         for steps in (without_list, with_list):
-            self.assertEqual(steps.strip().splitlines()[-1].split(". ", 1)[1], last)
             gate = steps.index("only when the first line of `check.md` is `pass`")
             self.assertLess(steps.index("ws check 05_ship <run>"), gate)
             self.assertLess(gate, steps.index("On `fail: <why>`, fix what it names"))
-            self.assertLess(steps.index("On `fail: <why>`"), steps.index(last))
-        self.assertLess(without_list.index("/werk:review"), without_list.index(last))
+        self.assertIn("fresh review", text)
+        self.assertIn("outside the reviewed branch", text)
+        self.assertLess(without_list.index("/werk:review"), len(without_list))
         self.assertIn("base branch", without_list)
 
     def test_review_files_stay_in_the_workspace(self):
@@ -149,6 +150,9 @@ class SoftwareKitDataTest(unittest.TestCase):
             self.assertIn("## " + heading, text)
         self.assertIn("Risky: none", text)
         self.assertIn("Risky: <N> items", text)
+        self.assertIn("Reviewed commit: <full 40-character SHA>", text)
+        self.assertIn("glab", text)
+        self.assertIn("plain commit", text.lower())
         self.assertIn('gh pr comment "<pull request link>" --body-file "<workspace>/_review/<branch slug>.md"', text)
         self.assertNotIn("<number>", text)
         self.assertIn("The remote is `origin`; with no `origin`, the first remote in `git remote -v`.", text)
@@ -352,26 +356,37 @@ def copy_sample(name, ws):
     shutil.copytree(os.path.join(KIT, "samples", name), ws, dirs_exist_ok=True)
 
 
-def fake_gh_env():
+def fake_gh_env(sha=FAKE_SHA):
     folder = make_tmp()
     if os.name == "nt":
         py = os.path.join(folder, "fake_gh.py")
         with open(py, "w", encoding="utf-8") as handle:
             handle.write(
                 "import sys\n"
-                "want = ['pr', 'view', %r, '--json', 'state,comments,headRefName,headRefOid']\n"
+                "want = ['pr', 'view', %r, '--json', 'state,comments,headRefName,headRefOid,url']\n"
                 "if sys.argv[1:] != want:\n"
                 "    sys.stderr.write('fake gh: unexpected arguments: ' + ' '.join(sys.argv[1:]) + '\\n')\n"
                 "    sys.exit(97)\n"
-                "print('{\"state\": \"OPEN\", \"comments\": [{\"body\": \"Matches spec: yes\\\\nCommit: %s\\\\n\\\\nRisky: none\"}], \"headRefName\": \"feat/sample\", \"headRefOid\": \"%s\"}')\n"
-                % (URL, FAKE_SHA, FAKE_SHA)
+                "print('{\"state\": \"OPEN\", \"url\": \"%s\", \"comments\": [{\"body\": \"Matches spec: yes\\\\nReviewed commit: %s\\\\n\\\\nRisky: none\"}], \"headRefName\": \"feat/sample\", \"headRefOid\": \"%s\"}')\n"
+                % (URL, URL, sha, sha)
             )
         with open(os.path.join(folder, "gh.cmd"), "w", encoding="utf-8", newline="\r\n") as handle:
             handle.write('@echo off\n"%s" -I "%s" %%*\n' % (sys.executable, py))
         return {"PATH": folder + os.pathsep + os.environ.get("PATH", "")}
     path = os.path.join(folder, "gh")
     with open(path, "w", encoding="utf-8") as handle:
-        handle.write(FAKE_GH)
+        handle.write(
+            """#!/bin/sh
+if [ "$#" -ne 5 ] || [ "$1" != pr ] || [ "$2" != view ] || [ "$3" != "%s" ] \\
+   || [ "$4" != --json ] || [ "$5" != state,comments,headRefName,headRefOid,url ]; then
+  echo "fake gh: unexpected arguments: $*" >&2
+  exit 97
+fi
+cat <<'EOF'
+{"state": "OPEN", "url": "%s", "comments": [{"body": "Matches spec: yes\\nReviewed commit: %s\\n\\nRisky: none"}], "headRefName": "%s", "headRefOid": "%s"}
+EOF
+""" % (URL, URL, sha, "feat/sample", sha)
+        )
     os.chmod(path, 0o755)
     return {"PATH": folder + os.pathsep + os.environ.get("PATH", "")}
 
@@ -420,8 +435,11 @@ class SoftwareKitTest(TmpCase):
             git(["commit", "-q", "--allow-empty", "-m", "start"], root)
         else:
             git(["switch", "-q", "-c", "feat/sample"], root)
+        git(["remote", "add", "origin", "https://github.com/example/app.git"], root)
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True,
+                             text=True).stdout.strip()
         copy_sample("good", ws)
-        env = fake_gh_env()
+        env = fake_gh_env(sha)
         for stage in stages:
             self.ok(run_ws(["check", stage, "sample"], cwd=ws, env=env))
         return ws, root
@@ -507,7 +525,8 @@ class SoftwareKitTest(TmpCase):
                 self.ok(run_ws(["brief"], cwd=ws))
                 with open(os.path.join(ws, "NOW.md"), encoding="utf-8") as handle:
                     needs = handle.read().split("## Needs you\n")[1].split("\n\n")[0]
-                self.assertIn("review 05_ship/sample: open the pull request", needs.splitlines())
+                self.assertIn("review 05_ship/sample: open the pull request, merge request, or shipped commit",
+                              needs.splitlines())
 
     def test_force_push_refused_in_software_workspace(self):
         ws, root = self.built("nested")
@@ -600,8 +619,11 @@ class SoftwareKitTest(TmpCase):
 
     def test_ship_contract_follows_merge_policy(self):
         text = contract("05_ship")
-        self.assertIn("agent-after-green", text)
-        self.assertIn('"merge"', text)
+        self.assertRegex(
+            text,
+            r'only when `_meta/workspace\.json` sets `"merge": "agent-after-green"` and every check is green',
+        )
+        self.assertIn("leave merging to the owner", text)
 
 
 if __name__ == "__main__":

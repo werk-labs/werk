@@ -1,12 +1,12 @@
 # Review
 
-The review is one comment on the pull request, written by the `reviewer` agent, which cannot edit files.
+The review is one comment on the pull request, merge request, or shipped commit (for workspaces that land without pull requests), written by the `reviewer` agent, which cannot edit files.
 
 The base branch is the branch the pull request merges into, which is the default branch unless the pull request targets another. The remote is `origin`; with no `origin`, the first remote in `git remote -v`.
 
 1. The main agent runs `git fetch "<remote>" "<base branch>"`, then creates the folder with `mkdir -p "<workspace>/_review"` and saves the diff with `git diff "FETCH_HEAD...HEAD" --output="<workspace>/_review/<branch slug>.diff"`, with no shell redirection; FETCH_HEAD is what the fetch just read, whatever branches the clone tracks. If the fetch fails, say so and stop: do not review a stale diff. If saving the diff fails, say so and stop.
-2. It starts the `reviewer` agent with three paths: the saved diff, the run's `spec.md` and its `plan.md`.
-3. The reviewer returns the comment as text. With gh, the main agent writes it to `<workspace>/_review/<branch slug>.md` and posts it to the pull request's full link, not its number: `gh pr comment "<pull request link>" --body-file "<workspace>/_review/<branch slug>.md"`. Without gh, it shows the comment for the owner to post.
+2. It starts the `reviewer` agent with three paths: the saved diff, the run's `spec.md` and its `plan.md`. Give it the full commit SHA from `git rev-parse HEAD` so it can record it in the comment.
+3. The reviewer returns the comment as text. With gh, the main agent writes it to `<workspace>/_review/<branch slug>.md` and posts it to the pull request's full link, not its number: `gh pr comment "<pull request link>" --body-file "<workspace>/_review/<branch slug>.md"`. With glab, post it to the merge request with `glab mr note` (or show it for the owner to post). For a plain commit on the default branch, place the full review comment in `ship.md` below `Commit: <full 40-character SHA>`. Without gh or glab, show the comment for the owner to post.
 
 `_review/` is ignored by git; delete both files once the comment is posted.
 
@@ -24,4 +24,4 @@ Behaviour the diff changes that no test covers.
 ## Risky
 What could go wrong once this ships.
 
-Write only findings that change what ships; under a heading with none, write "None." The last line is `Risky: none` or `Risky: <N> items`, with N the number of items under Risky.
+Write only findings that change what ships; under a heading with none, write "None." Right before the last line, write `Reviewed commit: <full 40-character SHA>`. The last line is `Risky: none` or `Risky: <N> items`, with N the number of items under Risky.

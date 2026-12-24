@@ -74,7 +74,7 @@ The five stages are fixed. A plan that drops or renames one is refused. A check 
 Two rules join the three that every workspace has. They are rules 4 and 5 of the workspace's `AGENTS.md`:
 
 ```text
-Every change goes through a short branch and a pull request; never commit to the default branch.
+Every change goes through a short branch and a pull request or merge request, unless the workspace lands reviewed commits directly on the default branch.
 Name the lane, small or full, in one line before you start; a small change skips the stages: [_shared/lanes.md](_shared/lanes.md).
 ```
 

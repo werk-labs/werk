@@ -31,10 +31,10 @@
   "rendered": [
     "_review/"
   ],
-  "review_artifact": "the pull request",
+  "review_artifact": "the pull request, merge request, or shipped commit",
   "review_stage": "05_ship",
   "hard_rules": [
-    "Every change goes through a short branch and a pull request; never commit to the default branch.",
+    "Every change goes through a short branch and a pull request or merge request, unless the workspace lands reviewed commits directly on the default branch.",
     "Name the lane, small or full, in one line before you start; a small change skips the stages: [_shared/lanes.md](_shared/lanes.md)."
   ],
   "tools": [

@@ -320,5 +320,18 @@ class SkillsTest(TmpCase):
 
     def test_review_skill_follows_merge_policy(self):
         text = read("review")
-        self.assertIn("agent-after-green", text)
-        self.assertIn("merge", text)
+        self.assertRegex(
+            text,
+            r"When `merge` in `_meta/workspace\.json` is `owner` \(the default\), never merge",
+        )
+        self.assertRegex(
+            text,
+            r"When it is `agent-after-green`, the agent may merge only after every check is green\.",
+        )
+
+    def test_review_checks_owner_proxy_before_running_pass(self):
+        text = read("review")
+        self.assertIn("owner_proxy", text)
+        self.assertRegex(text, r"(?i)their own terminal")
+        self.assertRegex(text, r"(?i)owner_proxy.{0,80}(false|disabled|off)")
+        self.assertRegex(text, r"(?i)05_ship.{0,180}(40-character|full.{0,20}sha)")

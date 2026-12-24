@@ -25,7 +25,7 @@ Claude names what to open, then waits. You say pass or fail and why. It records 
 
 The artifact and its stage come from the kit:
 
-- software: stage `05_ship`, the pull request
+- software: stage `05_ship`, the pull request, merge request, or shipped commit
 - design: stage `03_pick`, the side-by-side sheet, sheet.html in the 03_pick run folder
 - photo: stage `03_cull`, the contact sheet, sheet.html in the 03_cull run folder
 - video: stage `03_storyboard`, the contact sheet, sheet.html in the 03_storyboard run folder
