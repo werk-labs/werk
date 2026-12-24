@@ -317,3 +317,8 @@ class SkillsTest(TmpCase):
         item = next(line for line in section.splitlines() if line.startswith("- `kit`"))
         for kit in ("blank", "software", "design", "video", "photo"):
             self.assertIn('"%s"' % kit, item)
+
+    def test_review_skill_follows_merge_policy(self):
+        text = read("review")
+        self.assertIn("agent-after-green", text)
+        self.assertIn("merge", text)

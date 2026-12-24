@@ -93,7 +93,9 @@ class SoftwareKitDataTest(unittest.TestCase):
         self.assertIn('gh pr comment "<pull request link>" --body-file', text)
         self.assertNotIn("<number>", text)
         self.assertIn("`_shared/review.md`", text)
-        last = "Commit `ship.md` and the verdict, push them, then the owner merges the pull request."
+        last = ('Commit `ship.md` and the verdict, push them, then the owner merges the pull request '
+                '(unless `_meta/workspace.json` sets `"merge": "agent-after-green"` and every check is green, '
+                'in which case the agent may merge it).')
         without_list = text[without:text.index("With gh")]
         with_list = text[text.index("With gh"):text.index("## Outputs")]
         for steps in (without_list, with_list):
@@ -291,16 +293,17 @@ class SoftwareKitDataTest(unittest.TestCase):
 
 PLAN = os.path.join(KIT, "plan.json")
 URL = "https://github.com/example/app/pull/1"
+FAKE_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
 FAKE_GH = """#!/bin/sh
 if [ "$#" -ne 5 ] || [ "$1" != pr ] || [ "$2" != view ] || [ "$3" != "%s" ] \\
-   || [ "$4" != --json ] || [ "$5" != state,comments,headRefName ]; then
+   || [ "$4" != --json ] || [ "$5" != state,comments,headRefName,headRefOid ]; then
   echo "fake gh: unexpected arguments: $*" >&2
   exit 97
 fi
 cat <<'EOF'
-{"state": "OPEN", "comments": [{"body": "Matches spec: yes\\n\\nRisky: none"}], "headRefName": "%s"}
+{"state": "OPEN", "comments": [{"body": "Matches spec: yes\\nCommit: %s\\n\\nRisky: none"}], "headRefName": "%s", "headRefOid": "%s"}
 EOF
-""" % (URL, "feat/sample")
+""" % (URL, FAKE_SHA, "feat/sample", FAKE_SHA)
 BAD_REASONS = {
     "01_spec": "fail: spec.md: a criterion is not written as - AC<n>: <text>",
     "02_plan": "fail: plan.md: step 2 names no file",
@@ -356,12 +359,12 @@ def fake_gh_env():
         with open(py, "w", encoding="utf-8") as handle:
             handle.write(
                 "import sys\n"
-                "want = ['pr', 'view', %r, '--json', 'state,comments,headRefName']\n"
+                "want = ['pr', 'view', %r, '--json', 'state,comments,headRefName,headRefOid']\n"
                 "if sys.argv[1:] != want:\n"
                 "    sys.stderr.write('fake gh: unexpected arguments: ' + ' '.join(sys.argv[1:]) + '\\n')\n"
                 "    sys.exit(97)\n"
-                "print('{\"state\": \"OPEN\", \"comments\": [{\"body\": \"Matches spec: yes\\\\n\\\\nRisky: none\"}], \"headRefName\": \"feat/sample\"}')\n"
-                % URL
+                "print('{\"state\": \"OPEN\", \"comments\": [{\"body\": \"Matches spec: yes\\\\nCommit: %s\\\\n\\\\nRisky: none\"}], \"headRefName\": \"feat/sample\", \"headRefOid\": \"%s\"}')\n"
+                % (URL, FAKE_SHA, FAKE_SHA)
             )
         with open(os.path.join(folder, "gh.cmd"), "w", encoding="utf-8", newline="\r\n") as handle:
             handle.write('@echo off\n"%s" -I "%s" %%*\n' % (sys.executable, py))
@@ -594,6 +597,11 @@ class SoftwareKitTest(TmpCase):
 
     def test_kit_json_has_at_most_three_questions(self):
         self.assertLessEqual(len(kit_json()["questions"]), 3)
+
+    def test_ship_contract_follows_merge_policy(self):
+        text = contract("05_ship")
+        self.assertIn("agent-after-green", text)
+        self.assertIn('"merge"', text)
 
 
 if __name__ == "__main__":
