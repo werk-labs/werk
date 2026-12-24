@@ -19,7 +19,10 @@ DEFAULT_CONFIG = {
     "created_with": "",
     "run_folders": True,
     "protected": [],
+    "owner_proxy": False,
+    "merge": "owner",
 }
+MERGE_POLICIES = ("owner", "agent-after-green")
 MANIFESTS = (
     "package.json",
     "composer.json",
@@ -36,6 +39,16 @@ PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(_
 KITS_DIR = os.path.join(PLUGIN_ROOT, "kits")
 
 
+def _valid_owner_proxy(value):
+    # type: (object) -> bool
+    if isinstance(value, bool):
+        return True
+    if not isinstance(value, str):
+        return False
+    name = value.strip()
+    return bool(name) and name.lower() != "owner" and one_line(value) == value
+
+
 KIT_RE = r"[a-z0-9-]+"
 # What each key must hold, as the edit an owner makes: (key, test, the value to set).
 CONFIG_RULES = (
@@ -46,6 +59,8 @@ CONFIG_RULES = (
     ("run_folders", lambda v: isinstance(v, bool), "true or false"),
     ("protected", lambda v: isinstance(v, list) and all(is_relative_path(e) for e in v),
      "a list of folder names, or []"),
+    ("owner_proxy", _valid_owner_proxy, 'false, true, or an agent name (not "owner")'),
+    ("merge", lambda v: isinstance(v, str) and v in MERGE_POLICIES, '"owner" or "agent-after-green"'),
 )
 
 

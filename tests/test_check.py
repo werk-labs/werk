@@ -10,7 +10,7 @@ import subprocess
 import unittest
 from unittest import mock
 
-from helpers import LAYOUTS, TmpCase, make_tmp, make_workspace, run_ws
+from helpers import LAYOUTS, TmpCase, make_tmp, make_workspace, run_ws, run_ws_as_owner
 
 from werk import brief, check, paths
 
@@ -45,9 +45,17 @@ class CheckTest(TmpCase):
         put(os.path.join(self.ws, "_tools", "checks", stage, name + ".py"), script(body, code))
 
     def check(self, *args, **kwargs):
-        """check.run in this process. Returns (exit code, stdout, stderr)."""
+        """check.run in this process as the owner (tty, no agent env). Returns (exit code, stdout, stderr)."""
+        fake_stdin = mock.Mock()
+        fake_stdin.isatty.return_value = True
+        clean = {k: v for k, v in os.environ.items()
+                 if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX",
+                              "CODEX_THREAD_ID", "CODEX_CI", "ANTIGRAVITY_AGENT",
+                              "GROK_BUILD", "CURSOR_AGENT", "AI_AGENT")}
         out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with mock.patch.dict(os.environ, clean, clear=True), \
+                mock.patch.object(check.sys, "stdin", fake_stdin), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = check.run(self.ws, kwargs.get("stage", "01_spec"), kwargs.get("run", "alpha"),
                              kwargs.get("mode"), kwargs.get("words"), DAY)
         return code, out.getvalue(), err.getvalue()
@@ -276,8 +284,8 @@ class CheckTest(TmpCase):
             put(os.path.join(run_dir, "spec.md"), "the spec\n")
             for where in (root, sub):
                 with self.subTest(layout=layout, where=where):
-                    self.assertEqual(run_ws(["check", "01_spec", "alpha", "--pass", "good"], where).returncode, 0)
-                    r = run_ws(["check", "01_spec", "alpha", "--reopen", "one more scene"], where)
+                    self.assertEqual(run_ws_as_owner(["check", "01_spec", "alpha", "--pass", "good"], where).returncode, 0)
+                    r = run_ws_as_owner(["check", "01_spec", "alpha", "--reopen", "one more scene"], where)
                     self.assertEqual(r.returncode, 0, r.stderr)
                     self.assertEqual(r.stdout, LEARN % "01_spec of alpha")
                     self.assertEqual(r.stderr, "")
@@ -288,9 +296,9 @@ class CheckTest(TmpCase):
         name = "two\nlines"
         folder = os.path.join(self.ws, "stages", "01_spec", "output", name)
         put(os.path.join(folder, "spec.md"), "x\n")
-        r = run_ws(["check", "01_spec", name, "--pass", "good"], cwd=self.ws)
+        r = run_ws_as_owner(["check", "01_spec", name, "--pass", "good"], cwd=self.ws)
         self.assertEqual(r.returncode, 0, r.stderr)
-        r = run_ws(["check", "01_spec", name, "--reopen", "again"], cwd=self.ws)
+        r = run_ws_as_owner(["check", "01_spec", name, "--reopen", "again"], cwd=self.ws)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, LEARN % "01_spec of two\\nlines")
         self.assertEqual(r.stdout.count("\n"), 1)
@@ -301,7 +309,7 @@ class CheckTest(TmpCase):
             ws, root, _ = make_workspace(layout)
             put(os.path.join(ws, "stages", "01_spec", "output", "alpha", "spec.md"), "the spec\n")
             with self.subTest(layout=layout):
-                r = run_ws(["check", "01_spec", "alpha", "--reopen", "again"], root)
+                r = run_ws_as_owner(["check", "01_spec", "alpha", "--reopen", "again"], root)
                 self.assertEqual(r.returncode, 2)
                 self.assertNotIn("/werk:learn", r.stdout + r.stderr)
                 self.assertNotIn("Reopened", r.stdout + r.stderr)
@@ -363,8 +371,8 @@ class CheckTest(TmpCase):
         ws = make_workspace("root", run_folders=False)[0]
         for stage in ("01_spec", "02_plan"):
             put(os.path.join(ws, "stages", stage, "output", "work.md"), "x\n")
-            self.assertEqual(run_ws(["check", stage, "--pass", "done"], cwd=ws).returncode, 0)
-        r = run_ws(["check", "01_spec", "--reopen", "redo the spec"], cwd=ws)
+            self.assertEqual(run_ws_as_owner(["check", stage, "--pass", "done"], cwd=ws).returncode, 0)
+        r = run_ws_as_owner(["check", "01_spec", "--reopen", "redo the spec"], cwd=ws)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, LEARN % "01_spec")
         self.assertRegex(read(os.path.join(ws, "stages", "01_spec", "output", "check.md")),
@@ -376,7 +384,7 @@ class CheckTest(TmpCase):
             put(os.path.join(ws, "stages", "01_spec", "output", run, "spec.md"), "x\n")
         subprocess.run(["git", "commit", "--allow-empty", "-q", "-m", "init"], cwd=root, check=True)
         subprocess.run(["git", "checkout", "-q", "-b", "feat/beta"], cwd=root, check=True)
-        r = run_ws(["check", "01_spec", "--pass", "ok"], cwd=root)
+        r = run_ws_as_owner(["check", "01_spec", "--pass", "ok"], cwd=root)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.isfile(os.path.join(ws, "stages", "01_spec", "output", "beta", "check.md")))
         self.assertFalse(os.path.exists(os.path.join(ws, "stages", "01_spec", "output", "alpha", "check.md")))
@@ -477,7 +485,7 @@ class CheckTest(TmpCase):
         output = os.path.join(self.ws, "stages", "01_spec", "output")
         os.chmod(output, 0)
         try:
-            r = run_ws(["check", "01_spec", "--pass", "ok"], cwd=self.sub)
+            r = run_ws_as_owner(["check", "01_spec", "--pass", "ok"], cwd=self.sub)
         finally:
             os.chmod(output, 0o755)
         self.assertEqual((r.returncode, r.stdout), (1, ""))
@@ -498,7 +506,7 @@ class CheckTest(TmpCase):
 
         r = run_ws(["check", "01_spec", name], cwd=self.sub)  # no check script: --pass is next
         nexts(r.stderr)
-        r = run_ws(["check", "01_spec", name, "--pass", "ok"], cwd=self.sub)
+        r = run_ws_as_owner(["check", "01_spec", name, "--pass", "ok"], cwd=self.sub)
         self.assertEqual(r.returncode, 0, r.stderr)
         r = run_ws(["check", "01_spec", name, "--fail", "again"], cwd=self.sub)  # passed: --reopen
         nexts(r.stderr)
@@ -552,7 +560,7 @@ class NowAfterCheckTest(TmpCase):
                     if not flags:
                         put(os.path.join(ws, "_tools", "checks", "01_spec", "size.py"),
                             script('print("why")', code))
-                    result = run_ws(["check", "01_spec", "alpha"] + flags, cwd=ws)
+                    result = run_ws_as_owner(["check", "01_spec", "alpha"] + flags, cwd=ws)
                     self.assertEqual(result.returncode, code, result.stderr)
                     self.assert_now_is_built(ws)
                     if code == 1:
@@ -569,7 +577,7 @@ class NowAfterCheckTest(TmpCase):
                             script('print("spec ok")'))
                         if blocked:
                             os.makedirs(os.path.join(ws, "NOW.md"))
-                        r = run_ws(["check", "01_spec", "alpha"] + flags, cwd=ws)
+                        r = run_ws_as_owner(["check", "01_spec", "alpha"] + flags, cwd=ws)
                         results.append((r.returncode, r.stdout, r.stderr))
                         self.assertTrue(os.path.isfile(os.path.join(
                             ws, "stages", "01_spec", "output", "alpha", "check.md")))
@@ -595,7 +603,15 @@ class NowAfterCheckTest(TmpCase):
                 held.pop()
 
         seen = []
-        with mock.patch.object(paths, "locked", tracking), \
+        fake_stdin = mock.Mock()
+        fake_stdin.isatty.return_value = True
+        clean = {k: v for k, v in os.environ.items()
+                 if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX",
+                              "CODEX_THREAD_ID", "CODEX_CI", "ANTIGRAVITY_AGENT",
+                              "GROK_BUILD", "CURSOR_AGENT", "AI_AGENT")}
+        with mock.patch.dict(os.environ, clean, clear=True), \
+                mock.patch.object(check.sys, "stdin", fake_stdin), \
+                mock.patch.object(paths, "locked", tracking), \
                 mock.patch.object(brief, "write_now", side_effect=lambda w, now=None: seen.append(list(held))):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 code = check.run(ws, "01_spec", "alpha", "pass", "fine", DAY)
@@ -618,7 +634,7 @@ class VerdictTamperTest(TmpCase):
         return os.path.join(folder or self.run_dir, "check.md")
 
     def test_verdict_is_read_only_and_digest_recorded(self):
-        r = run_ws(["check", "01_spec", "alpha", "--pass", "good"], cwd=self.ws)
+        r = run_ws_as_owner(["check", "01_spec", "alpha", "--pass", "good"], cwd=self.ws)
         self.assertEqual(r.returncode, 0, r.stderr)
         path = self.check_path()
         mode = stat.S_IMODE(os.stat(path).st_mode)
@@ -628,7 +644,7 @@ class VerdictTamperTest(TmpCase):
         with self.assertRaises(PermissionError):
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write("forged\n")
-        verdicts_path = os.path.join(self.ws, "_meta", "verdicts.json")
+        verdicts_path = os.path.join(self.ws, "_meta", "verdicts", "alpha.json")
         self.assertTrue(os.path.isfile(verdicts_path))
         with open(verdicts_path, encoding="utf-8") as handle:
             digests = json.load(handle)
@@ -637,8 +653,8 @@ class VerdictTamperTest(TmpCase):
         self.assertEqual(digests["stages/01_spec/output/alpha/check.md"], expected)
 
     def test_reopen_and_recheck_unlock_update_and_relock(self):
-        self.assertEqual(run_ws(["check", "01_spec", "alpha", "--pass", "good"], cwd=self.ws).returncode, 0)
-        r = run_ws(["check", "01_spec", "alpha", "--reopen", "fix detail"], cwd=self.ws)
+        self.assertEqual(run_ws_as_owner(["check", "01_spec", "alpha", "--pass", "good"], cwd=self.ws).returncode, 0)
+        r = run_ws_as_owner(["check", "01_spec", "alpha", "--reopen", "fix detail"], cwd=self.ws)
         self.assertEqual(r.returncode, 0, r.stderr)
         path = self.check_path()
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode) & 0o222, 0)
@@ -646,7 +662,7 @@ class VerdictTamperTest(TmpCase):
         r = run_ws(["check", "01_spec", "alpha"], cwd=self.ws)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode) & 0o222, 0)
-        with open(os.path.join(self.ws, "_meta", "verdicts.json"), encoding="utf-8") as handle:
+        with open(os.path.join(self.ws, "_meta", "verdicts", "alpha.json"), encoding="utf-8") as handle:
             digests = json.load(handle)
         with open(path, "rb") as handle:
             expected = hashlib.sha256(handle.read().replace(b"\r\n", b"\n")).hexdigest()
@@ -665,27 +681,98 @@ class VerdictTamperTest(TmpCase):
         self.assertIn("[stops work]", r.stderr)
         self.assertIn("does not match its recorded digest", r.stderr)
         # Reopening a tampered verdict also refuses
-        r = run_ws(["check", "01_spec", "alpha", "--reopen", "try"], cwd=self.ws)
+        r = run_ws_as_owner(["check", "01_spec", "alpha", "--reopen", "try"], cwd=self.ws)
         self.assertEqual(r.returncode, 2)
         self.assertIn("[stops work]", r.stderr)
         # Checking a later stage also detects the tampered earlier verdict
-        r = run_ws(["check", "02_plan", "alpha", "--pass", "looks good"], cwd=self.ws)
+        r = run_ws_as_owner(["check", "02_plan", "alpha", "--pass", "looks good"], cwd=self.ws)
         self.assertEqual(r.returncode, 2)
         self.assertIn("[stops work]", r.stderr)
         self.assertIn("01_spec alpha", r.stderr)
         # Owner re-recording the tampered stage repairs it and updates the digest
-        r = run_ws(["check", "01_spec", "alpha", "--fail", "was forged"], cwd=self.ws)
+        r = run_ws_as_owner(["check", "01_spec", "alpha", "--fail", "was forged"], cwd=self.ws)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertEqual(r.stderr, "")
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode) & 0o222, 0)
         # Subsequent check on 02_plan now works
-        r = run_ws(["check", "02_plan", "alpha", "--pass", "looks good"], cwd=self.ws)
+        r = run_ws_as_owner(["check", "02_plan", "alpha", "--pass", "looks good"], cwd=self.ws)
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_legacy_workspace_without_digests_stays_compatible(self):
         put(self.check_path(), "pass\nscript: old | 2026-01-01\n")
-        r = run_ws(["check", "02_plan", "alpha", "--pass", "good"], cwd=self.ws)
+        r = run_ws_as_owner(["check", "02_plan", "alpha", "--pass", "good"], cwd=self.ws)
         self.assertEqual(r.returncode, 0, r.stderr)
+
+
+class OwnerGuardAndProxyTest(TmpCase):
+    def setUp(self):
+        self.ws, self.root, self.sub = make_workspace("root")
+        self.run_dir = os.path.join(self.ws, "stages", "01_spec", "output", "alpha")
+        put(os.path.join(self.run_dir, "spec.md"), "the spec\n")
+
+    def _set_proxy(self, value):
+        cfg_path = os.path.join(self.ws, "_meta", "workspace.json")
+        cfg = json.loads(read(cfg_path))
+        cfg["owner_proxy"] = value
+        put(cfg_path, json.dumps(cfg, indent=2) + "\n")
+
+    def _call(self, mode, words="ok", isatty=False, env=None):
+        fake_stdin = mock.Mock()
+        fake_stdin.isatty.return_value = isatty
+        clean = {k: v for k, v in os.environ.items()
+                 if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX",
+                              "CODEX_THREAD_ID", "CODEX_CI", "ANTIGRAVITY_AGENT",
+                              "GROK_BUILD", "CURSOR_AGENT", "AI_AGENT")}
+        if env:
+            clean.update(env)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, clean, clear=True), \
+                mock.patch.object(check.sys, "stdin", fake_stdin), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = check.run(self.ws, "01_spec", "alpha", mode, words, DAY)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_owner_flags_refused_without_tty(self):
+        for mode in ("pass", "skip"):
+            with self.subTest(mode=mode):
+                code, _, err = self._call(mode, isatty=False)
+                self.assertEqual(code, 2, err)
+                self.assertFalse(os.path.exists(os.path.join(self.run_dir, "check.md")))
+        # Put a real pass via TTY so we can test --reopen refusal without TTY
+        self.assertEqual(self._call("pass", isatty=True)[0], 0)
+        code, _, err = self._call("reopen", words="retry", isatty=False)
+        self.assertEqual(code, 2, err)
+        self.assertTrue(read(os.path.join(self.run_dir, "check.md")).startswith("pass\n"))
+
+    def test_owner_flags_refused_in_agent_shell_even_with_tty(self):
+        for mode in ("pass", "skip"):
+            with self.subTest(mode=mode):
+                code, _, err = self._call(mode, isatty=True, env={"CLAUDECODE": "1"})
+                self.assertEqual(code, 2, err)
+                self.assertFalse(os.path.exists(os.path.join(self.run_dir, "check.md")))
+        self.assertEqual(self._call("pass", isatty=True)[0], 0)
+        code, _, err = self._call("reopen", words="retry", isatty=True, env={"CLAUDECODE": "1"})
+        self.assertEqual(code, 2, err)
+        self.assertTrue(read(os.path.join(self.run_dir, "check.md")).startswith("pass\n"))
+
+    def test_owner_proxy_true_records_agent_name_not_owner(self):
+        self._set_proxy(True)
+        code, _, err = self._call("pass", words="automated check", isatty=False, env={"CLAUDECODE": "1"})
+        self.assertEqual(code, 0, err)
+        line2 = read(os.path.join(self.run_dir, "check.md")).splitlines()[1]
+        self.assertIn("claude-code", line2)
+        self.assertNotIn("owner", line2)
+
+    def test_owner_proxy_named_agent_for_skip_and_reopen(self):
+        self._set_proxy("ci-bot")
+        code, _, err = self._call("skip", words="not needed", isatty=False, env={"CLAUDECODE": "1"})
+        self.assertEqual(code, 0, err)
+        line2 = read(os.path.join(self.run_dir, "check.md")).splitlines()[1]
+        self.assertEqual(line2, 'skipped by ci-bot | 2026-12-13 | "not needed"')
+        code, _, err = self._call("reopen", words="fix it", isatty=False, env={"CLAUDECODE": "1"})
+        self.assertEqual(code, 0, err)
+        line2 = read(os.path.join(self.run_dir, "check.md")).splitlines()[1]
+        self.assertEqual(line2, 'ci-bot | 2026-12-13 | "fix it"')
 
 
 if __name__ == "__main__":

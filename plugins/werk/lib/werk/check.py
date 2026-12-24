@@ -13,8 +13,52 @@ PARTIAL = 3
 PERSON = 4
 CRASHED = "check script crashed"
 WORDS = "\"<the owner's words>\""
+OWNER_MODES = ("pass", "skip", "reopen")
+AGENT_ENV_VARS = (
+    ("CLAUDECODE", "claude-code"),
+    ("CLAUDE_CODE_ENTRYPOINT", "claude-code"),
+    ("CODEX_SANDBOX", "codex"),
+    ("CODEX_THREAD_ID", "codex"),
+    ("CODEX_CI", "codex"),
+    ("ANTIGRAVITY_AGENT", "antigravity"),
+    ("GROK_BUILD", "grok-build"),
+    ("CURSOR_AGENT", "cursor"),
+    ("AI_AGENT", "agent"),
+)
 LEARN = ("Reopened %s. Next: make the correction and pass the check again; "
          "then offer /werk:learn in one line so the lesson is kept.\n")
+
+
+def _detect_agent():
+    # type: () -> tuple
+    """(env_var, agent_name) if inside an agent shell, else (None, None)."""
+    for var, default_name in AGENT_ENV_VARS:
+        value = os.environ.get(var, "").strip()
+        if value and value.lower() not in ("0", "false"):
+            if var == "AI_AGENT" and value.lower() not in ("1", "true", "owner"):
+                return var, paths.one_line(value)
+            return var, default_name
+    return None, None
+
+
+def _actor_for_mode(config, mode):
+    # type: (dict, str) -> tuple
+    """(actor_name or None, refusal_message or None) for --pass/--fail/--skip/--reopen."""
+    if mode not in OWNER_MODES:
+        return "owner", None
+    agent_var, agent_name = _detect_agent()
+    if sys.stdin.isatty() and agent_var is None:
+        return "owner", None
+    proxy = config.get("owner_proxy", False)
+    if proxy is False or proxy is None:
+        why = ("running inside an agent shell (%s)" % agent_var
+               if agent_var is not None else "stdin is not a terminal")
+        nxt = ('ask the owner to run it in their terminal, '
+               'or set "owner_proxy" in _meta/workspace.json')
+        return None, paths.fail("Refused to act as owner", why, nxt)
+    if isinstance(proxy, str):
+        return proxy.strip(), None
+    return agent_name or "agent", None
 
 
 def scripts_for(ws, stage):
@@ -217,13 +261,18 @@ def run(ws, stage_arg, run_arg, mode, words, today):
     day = today.isoformat()
     again = paths.command(["ws", "check", stage_arg] + ([] if run_arg is None else [run_arg])
                           + ([] if mode is None else ["--" + mode, str(words)]))
+    actor = "owner"
     if mode is not None:
         words = " ".join(str(words).split())
         if not words:
             return _refuse("No words given", "--%s needs the owner's words" % mode,
                            _command(stage, run, "--" + mode, WORDS))
+        actor, refusal = _actor_for_mode(config, mode)
+        if refusal is not None:
+            sys.stderr.write(refusal + "\n")
+            return 2
     if mode == "reopen":
-        code = _settle(ws, stage, run, 'fail: reopened\nowner | %s | "%s"\n' % (day, words), True, again, mode)
+        code = _settle(ws, stage, run, 'fail: reopened\n%s | %s | "%s"\n' % (actor, day, words), True, again, mode)
         if code == 0:
             where = stage if run == runs.UNNAMED else "%s of %s" % (stage, _escaped(run))
             sys.stdout.write(LEARN % where)
@@ -253,7 +302,10 @@ def run(ws, stage_arg, run_arg, mode, words, today):
             return _refuse("%s needs a person" % stage, person, _command(stage, run, "--pass", WORDS))
     else:
         line1 = runs.FAIL_PREFIX + words if mode == "fail" else "pass"
-        who = "skipped by the owner" if mode == "skip" else "owner"
+        if mode == "skip":
+            who = "skipped by the owner" if actor == "owner" else "skipped by " + actor
+        else:
+            who = actor
         line2 = '%s | %s | "%s"' % (who, day, words)
     refused = _settle(ws, stage, run, "%s\n%s\n" % (line1, line2), False, again, mode)
     if refused:

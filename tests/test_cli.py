@@ -5,7 +5,7 @@ import os
 import unittest
 from unittest import mock
 
-from helpers import PLUGIN, ROOT, TmpCase, make_tmp, run_ws
+from helpers import PLUGIN, ROOT, TmpCase, make_tmp, run_ws, run_ws_as_owner
 
 
 class CliTest(TmpCase):
@@ -126,7 +126,7 @@ class CliTest(TmpCase):
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
         with open(os.path.join(run_dir, "notas.md"), "w", encoding="utf-8") as handle:
             handle.write("Las notas.\n")
-        result = run_ws(["check", "01", "primera", "--pass", "está bien"], cwd=sub)
+        result = run_ws_as_owner(["check", "01", "primera", "--pass", "está bien"], cwd=sub)
         self.assertEqual(result.returncode, 0, result.stderr)
         payload["tool_input"]["file_path"] = os.path.join(run_dir, "otra.md")
         result = run_ws(["guard"], cwd=sub, stdin=json.dumps(payload))
@@ -164,9 +164,17 @@ class CliTest(TmpCase):
 
         here = os.getcwd()
         os.chdir(ws)
+        fake_stdin = mock.Mock()
+        fake_stdin.isatty.return_value = True
+        clean = {k: v for k, v in os.environ.items()
+                 if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX",
+                              "CODEX_THREAD_ID", "CODEX_CI", "ANTIGRAVITY_AGENT",
+                              "GROK_BUILD", "CURSOR_AGENT", "AI_AGENT")}
         try:
             out, err = io.StringIO(), io.StringIO()
-            with mock.patch.object(paths, "_read_config", reader), \
+            with mock.patch.dict(os.environ, clean, clear=True), \
+                    mock.patch.object(sys, "stdin", fake_stdin), \
+                    mock.patch.object(paths, "_read_config", reader), \
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = cli.main(argv)
         finally:

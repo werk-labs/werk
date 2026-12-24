@@ -37,6 +37,34 @@ def run_ws(args, cwd, stdin="", env=None):
     )
 
 
+_AGENT_VARS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX",
+               "CODEX_THREAD_ID", "CODEX_CI", "ANTIGRAVITY_AGENT",
+               "GROK_BUILD", "CURSOR_AGENT", "AI_AGENT")
+
+
+def run_ws_as_owner(args, cwd, env=None):
+    """Run ws with a real tty on stdin and no agent env vars, as the owner at a terminal."""
+    clean = {k: v for k, v in os.environ.items() if k not in _AGENT_VARS}
+    if env:
+        clean.update(env)
+    cmd = [sys.executable, "-I", "-B", os.path.join(PLUGIN, "bin", "ws")] + list(args)
+    if os.name == "nt":
+        return subprocess.run(
+            cmd, cwd=cwd, input="", capture_output=True,
+            text=True, encoding="utf-8", errors="replace", env=clean,
+        )
+    import pty
+    master, slave = pty.openpty()
+    try:
+        return subprocess.run(
+            cmd, cwd=cwd, stdin=slave, capture_output=True,
+            text=True, encoding="utf-8", errors="replace", env=clean,
+        )
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
 def safe_rmtree(path):
     """Remove path recursively, clearing read-only attributes on Windows and avoiding Python 3.12+ warnings."""
     if not os.path.lexists(path):
@@ -849,7 +877,10 @@ class MediaKitTests:
                     with open(os.path.join(ws, "NOW.md"), encoding="utf-8") as handle:
                         self.assertIn("review %s/sample: open %s" % (self.REVIEW, self.kit()["review_artifact"]),
                                       handle.read())
-                self.ok(self.check(ws, path, self.REVIEW, "--pass", "these shots"))
+                self.ok(self.owner_check(ws, path, self.REVIEW, "--pass", "these shots"))
+
+    def owner_check(self, ws, path, stage, *more):
+        return run_ws_as_owner(["check", stage, "sample"] + list(more), cwd=ws, env={"PATH": path})
 
     def good_run(self, layout):
         ws, path = self.with_sample(layout, "good")

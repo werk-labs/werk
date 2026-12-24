@@ -8,7 +8,7 @@ from unittest import mock
 import contextlib
 import io
 
-from helpers import LAYOUTS, TmpCase, make_dir_link, make_kits, make_tmp, run_ws
+from helpers import LAYOUTS, TmpCase, make_dir_link, make_kits, make_tmp, run_ws, run_ws_as_owner
 
 from werk import doctor, paths
 
@@ -209,7 +209,7 @@ class DoctorTest(TmpCase):
         text = self.has(ws, "stops work", "first line")
         self.assertIn('Fix: record it again with ws check 01_spec one --pass "<the owner\'s words>" '
                       '(or --fail "<why>")', text)
-        result = run_ws(["check", "01_spec", "one", "--pass", "looks right"], cwd=ws)
+        result = run_ws_as_owner(["check", "01_spec", "one", "--pass", "looks right"], cwd=ws)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.lacks(ws, "first line")
 
@@ -695,7 +695,7 @@ class DoctorTest(TmpCase):
                 ws, _ = fresh(layout)
                 self.assertEqual(run_ws(["make", "run", "one"], cwd=ws).returncode, 0)
                 put(os.path.join(ws, "stages", "01_spec", "output", "one", "spec.md"), "spec\n")
-                self.assertEqual(run_ws(["check", "01_spec", "one", "--pass", "good"], cwd=ws).returncode, 0)
+                self.assertEqual(run_ws_as_owner(["check", "01_spec", "one", "--pass", "good"], cwd=ws).returncode, 0)
                 self.assertEqual(self.doctor(ws).returncode, 0)
                 verdict_path = os.path.join(ws, "stages", "01_spec", "output", "one", "check.md")
                 os.chmod(verdict_path, 0o644)
@@ -704,7 +704,7 @@ class DoctorTest(TmpCase):
                 self.assertIn('Fix: record it again with ws check 01_spec one --pass "<the owner\'s words>" '
                               '(or --fail "<why>")', text)
                 self.assertEqual(self.doctor(ws).returncode, 1)
-                self.assertEqual(run_ws(["check", "01_spec", "one", "--pass", "verified"], cwd=ws).returncode, 0)
+                self.assertEqual(run_ws_as_owner(["check", "01_spec", "one", "--pass", "verified"], cwd=ws).returncode, 0)
                 self.lacks(ws, "does not match its recorded digest")
                 self.assertEqual(self.doctor(ws).returncode, 0)
 

@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import sys
 
-from helpers import LAYOUTS, PLUGIN, TmpCase, make_tmp, run_ws
+from helpers import LAYOUTS, PLUGIN, TmpCase, make_tmp, run_ws, run_ws_as_owner
 
 from werk import runs
 
@@ -70,7 +70,7 @@ class BlankKitTest(TmpCase):
                 ws = self.built(layout)
                 copy_sample("good", ws)
                 for stage in STAGES:
-                    result = run_ws(["check", stage, "sample", "--pass", "ok"], cwd=ws)
+                    result = run_ws_as_owner(["check", stage, "sample", "--pass", "ok"], cwd=ws)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 for stage in STAGES:
                     output = os.path.join(ws, "stages", stage, "output", "sample")

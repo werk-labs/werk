@@ -6,7 +6,7 @@ import subprocess
 import sys
 import unittest
 
-from helpers import LAYOUTS, PLUGIN, ROOT, TmpCase, doctor_bin, fake_browser, load_tool, make_tmp, png_bytes, run_ws
+from helpers import LAYOUTS, PLUGIN, ROOT, TmpCase, doctor_bin, fake_browser, load_tool, make_tmp, png_bytes, run_ws, run_ws_as_owner
 
 from werk import guard, kitfile, paths, plan, runs, scaffold
 
@@ -392,7 +392,7 @@ class DesignKitTest(TmpCase):
         copy_sample("good", ws)
         for stage in SCRIPTED[:2]:
             self.ok(run_ws(["check", stage, "sample"], cwd=ws))
-        self.ok(run_ws(["check", "03_pick", "sample", "--pass", "b, the calmer header"], cwd=ws))
+        self.ok(run_ws_as_owner(["check", "03_pick", "sample", "--pass", "b, the calmer header"], cwd=ws))
         for stage in SCRIPTED[2:]:
             self.ok(run_ws(["check", stage, "sample"], cwd=ws))
         return ws, root
@@ -460,7 +460,7 @@ class DesignKitTest(TmpCase):
                 self.assertEqual(tree(ws), before)
                 self.ok(run_ws(["brief"], cwd=ws))
                 self.assertIn(REVIEW_LINE % "sample", needs_you(ws))
-                self.ok(run_ws(["check", "03_pick", "sample", "--pass", "b, the calmer header"], cwd=ws))
+                self.ok(run_ws_as_owner(["check", "03_pick", "sample", "--pass", "b, the calmer header"], cwd=ws))
                 for stage in SCRIPTED[2:]:
                     self.ok(run_ws(["check", stage, "sample"], cwd=ws))
                     self.assertNotIn("partial", "\n".join(check_lines(ws, stage, "sample")))

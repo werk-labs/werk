@@ -165,6 +165,31 @@ class ConfigTest(TmpCase):
         self.assertIn("_meta/workspace.json", paths.config_problem(self.ws))
         self.assertEqual(paths.load_config(self.ws), paths.DEFAULT_CONFIG)
 
+    def test_merge_policy_default_and_validation(self):
+        self.assertEqual(paths.DEFAULT_CONFIG.get("merge"), "owner")
+        for valid in ("owner", "agent-after-green"):
+            _write(self.file, json.dumps({"merge": valid}))
+            cfg, problem = paths.read_config(self.ws)
+            self.assertIsNone(problem)
+            self.assertEqual(cfg["merge"], valid)
+        _write(self.file, json.dumps({"merge": "always"}))
+        _, problem = paths.read_config(self.ws)
+        self.assertIsNotNone(problem)
+        self.assertIn('"merge"', problem)
+
+    def test_owner_proxy_default_and_validation(self):
+        self.assertIs(paths.DEFAULT_CONFIG.get("owner_proxy"), False)
+        for valid in (False, True, "claude-code"):
+            _write(self.file, json.dumps({"owner_proxy": valid}))
+            cfg, problem = paths.read_config(self.ws)
+            self.assertIsNone(problem)
+            self.assertEqual(cfg["owner_proxy"], valid)
+        for invalid in ("owner", "Owner", "", "  ", 42):
+            _write(self.file, json.dumps({"owner_proxy": invalid}))
+            _, problem = paths.read_config(self.ws)
+            self.assertIsNotNone(problem, repr(invalid))
+            self.assertIn('"owner_proxy"', problem)
+
 
 class FailAndKitTest(unittest.TestCase):
     def test_fail_shape(self):
