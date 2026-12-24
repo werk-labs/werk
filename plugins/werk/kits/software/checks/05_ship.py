@@ -4,8 +4,8 @@
     python3 -I checks/05_ship.py WORKSPACE RUN_FOLDER
 
 ship.md names this branch's GitHub pull request, read through gh, or, as "Commit: <full SHA>" with
-the review below it, a commit that is on the default branch or lands there without a merge. One place only:
-any other link beside it, and any other host, goes to a person.
+the review below it, a commit that lands on the default branch without a merge. One place only: any other link beside
+it, any other host, and what has already landed go to a person.
 Prints one fact line (what it read), then the verdict line (the reason ws check stores).
 Exits 0 on a pass, 1 on a fail, 4 when a person decides (gh or git cannot tell, or it is for another branch or host).
 Standard library only, so a copy works as a workspace kit.py.
@@ -27,27 +27,30 @@ ANY_LINK = re.compile(r"[a-z][a-z0-9+.-]*://[^\s)\]>`\"']+", re.IGNORECASE)
 COMMIT = re.compile(r"^Commit: `?([0-9a-f]{40})`?\s*$", re.IGNORECASE | re.MULTILINE)
 REMOTE = re.compile(r"(?:[a-z+]+://)?(?:[^@/]+@)?(?:ssh\.)?github\.com(?::[0-9]+/|[:/])/?([^/]+/[^/]+?)(?:\.git)?/?",
                     re.IGNORECASE)
-# The end of a review: the commit it read, then the Risky line as its last line.
-REVIEW = re.compile(r"(?:^Reviewed commit: `?([0-9a-f]{40})`?\n+)?^Risky: (none|[0-9]+ items?)\Z", re.MULTILINE)
-FIELDS = "state,comments,headRefName,headRefOid"
+# The end of a review: the commit it read, the base branch and merge base it read it against, then the
+# Risky line as its last line.
+REVIEW = re.compile(r"(?:^Reviewed commit: `?([0-9a-f]{40})`?\n+(?:^Reviewed base: `?(\S+ [0-9a-f]{40})`?\n+)?)?"
+                    r"^Risky: (none|[0-9]+ items?)\Z", re.MULTILINE)
+FIELDS = "state,comments,headRefName,headRefOid,baseRefName"
 TIMEOUT = 60
 UNEXPECTED = "unexpected answer"
 
 
 def read_review(body):
-    """(the commit the review names or None, True when nothing is risky), or None when body is no review."""
+    """(the commit and the base the review names, each or None, True when nothing is risky), or None when
+    body is no review."""
     match = REVIEW.search("\n".join(line.rstrip() for line in body.splitlines()).rstrip())
-    return (match.group(1), match.group(2) == "none") if match else None
+    return (match.group(1), match.group(2), match.group(3) == "none") if match else None
 
 
-def objection(reviews, sha):
-    """Why sha may not ship by these reviews, or None. reviews: (commit, clean, ours). A risky review
+def objection(reviews, sha, base):
+    """Why sha may not ship onto base by these reviews, or None. reviews: (commit, base, clean, ours). A risky review
     of sha, or of no named commit, counts whoever wrote it and is not undone by a later clean one."""
-    if any(not clean and commit in (None, sha) for commit, clean, _ in reviews):
+    if any(not clean and commit in (None, sha) for commit, _, clean, _ in reviews):
         return "the review of commit %s reports risky items: fix them and review the new commit, " \
                "or the owner decides" % sha[:7]
-    if not any(clean and ours and commit == sha for commit, clean, ours in reviews):
-        return "no review of ours ends with Reviewed commit: %s and Risky: none" % sha
+    if not any(clean and ours and (commit, read) == (sha, base) for commit, read, clean, ours in reviews):
+        return "no review of ours ends with Reviewed commit: %s, Reviewed base: %s and Risky: none" % (sha, base)
     return None
 
 
@@ -60,7 +63,7 @@ def first_line(*texts):
 
 
 def read_pull_request(gh, url):
-    """(state, comments, head branch or "" when gh names none, head commit), or raises ValueError
+    """(state, comments, head branch or "" when gh names none, head commit, base branch), or raises ValueError
     with the reason gh could not read it."""
     try:
         result = subprocess.run([gh, "pr", "view", url, "--json", FIELDS],
@@ -77,11 +80,12 @@ def read_pull_request(gh, url):
         raise ValueError(UNEXPECTED)
     comments = data.get("comments") if isinstance(data, dict) else None
     if (not isinstance(data, dict) or data.get("state") not in ("OPEN", "MERGED", "CLOSED")
-            or not isinstance(data.get("headRefOid"), str) or not isinstance(comments, list)
+            or not isinstance(data.get("headRefOid"), str) or not isinstance(data.get("baseRefName"), str)
+            or not isinstance(comments, list)
             or not all(isinstance(c, dict) and isinstance(c.get("body"), str) for c in comments)):
         raise ValueError(UNEXPECTED)
     head = data.get("headRefName")
-    return data["state"], comments, head if isinstance(head, str) else "", data["headRefOid"]
+    return data["state"], comments, head if isinstance(head, str) else "", data["headRefOid"], data["baseRefName"]
 
 
 def git(folder, *args):
@@ -100,17 +104,23 @@ def remote_name(folder):
     return "origin" if "origin" in remotes else remotes[0] if remotes else None
 
 
-def default_branch(folder):
-    """The commit the default branch is at: read from the remote now, never from what an earlier fetch
-    left here. Without a remote, the local main or master. None when git cannot tell."""
+def read_base(folder, sha, branch=None):
+    """(branch, the commit it is at, its merge base with sha), the default branch when none is named. Read
+    from the remote now, never from what an earlier fetch left here; without a remote, the local main or
+    master. None when git cannot tell."""
     remote = remote_name(folder)
     if remote is None:
-        found = (git(folder, "rev-parse", "--verify", "--quiet", "refs/heads/" + name) for name in ("main", "master"))
-        return next((sha for sha in found if sha), None)
-    listed = re.match(r"ref: (refs/heads/\S+)\tHEAD\n([0-9a-f]{40})\tHEAD", git(folder, "ls-remote", "--symref", remote, "HEAD") or "")
-    if not listed or git(folder, "fetch", "--quiet", remote, listed.group(1)) is None:
-        return None
-    return listed.group(2)
+        branch = next((name for name in ("main", "master")
+                       if git(folder, "rev-parse", "--verify", "--quiet", "refs/heads/" + name)), None)
+        tip = branch and git(folder, "rev-parse", "refs/heads/" + branch)
+    else:
+        if branch is None:
+            listed = re.match(r"ref: refs/heads/(\S+)\tHEAD", git(folder, "ls-remote", "--symref", remote, "HEAD") or "")
+            branch = listed and listed.group(1)
+        fetched = branch and git(folder, "fetch", "--quiet", remote, "refs/heads/" + branch) is not None
+        tip = fetched and git(folder, "rev-parse", "FETCH_HEAD")
+    base = tip and git(folder, "merge-base", tip, sha)
+    return (branch, tip, base) if base else None
 
 
 def verdict(fact, line, code):
@@ -129,7 +139,7 @@ def check_pull_request(ws, url):
         return verdict("ship.md: %s" % url, "the pull request is not in this repository's remote: open %s and decide" % url,
                        PERSON)
     try:
-        state, comments, head, sha = read_pull_request(gh, url)
+        state, comments, head, sha, target = read_pull_request(gh, url)
     except ValueError as error:
         return verdict("ship.md: %s; gh: no answer" % url, "gh could not read %s: %s" % (url, error), PERSON)
     found = [(read_review(comment["body"]), comment.get("viewerDidAuthor") is True) for comment in comments]
@@ -143,28 +153,31 @@ def check_pull_request(ws, url):
         return verdict(fact, "the pull request was closed without a merge", FAIL)
     if sha != git(ws, "rev-parse", "HEAD"):
         return verdict(fact, "the pull request ships commit %s, which is not the commit here" % sha[:7], FAIL)
-    why = objection(reviews, sha)
+    base = read_base(ws, sha, target)
+    if base is None or state == "MERGED":  # once it is merged, nothing tells what it was merged onto
+        return verdict(fact, "git cannot read what the pull request lands on: open %s and decide" % url, PERSON)
+    why = objection(reviews, sha, "%s %s" % (target, base[2]))
     if why:
         return verdict(fact, why, FAIL)
-    return verdict(fact, "pull request %s, review comment found" % state.lower(), 0)
+    return verdict(fact, "pull request open, review comment found", 0)
 
 
 def check_commit(ws, sha, text):
     fact = "ship.md: commit %s" % sha
     if sha != git(ws, "rev-parse", "HEAD"):
         return verdict(fact, "commit %s is not the commit here" % sha[:7], FAIL)
+    found = read_base(ws, sha)
+    if found is None or found[2] == sha:  # once it has landed, nothing tells what it landed on
+        return verdict(fact, "git cannot read what commit %s lands on: look at the default branch and decide" % sha[:7],
+                       PERSON)
+    branch, tip, base = found
     review = read_review(text)
-    why = objection([review + (True,)] if review else [], sha)
+    why = objection([review + (True,)] if review else [], sha, "%s %s" % (branch, base))
     if why:
         return verdict(fact, why, FAIL)
-    tip = default_branch(ws)
-    if tip is None:
-        return verdict(fact, "git cannot read the default branch: look where commit %s lands and decide" % sha[:7], PERSON)
-    if git(ws, "merge-base", "--is-ancestor", sha, tip) is not None:
-        return verdict(fact, "commit %s is on the default branch and reviewed" % sha[:7], 0)
-    if git(ws, "merge-base", "--is-ancestor", tip, sha) is not None:
-        return verdict(fact, "commit %s is reviewed and lands without a merge" % sha[:7], 0)
-    return verdict(fact, "the default branch has moved: bring it in and review the new commit", FAIL)
+    if tip != base:
+        return verdict(fact, "the default branch has moved: bring it in and review the new commit", FAIL)
+    return verdict(fact, "commit %s is reviewed and lands without a merge" % sha[:7], 0)
 
 
 def main():

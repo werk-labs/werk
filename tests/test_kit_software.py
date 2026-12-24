@@ -146,6 +146,8 @@ class SoftwareKitDataTest(unittest.TestCase):
         self.assertIn("Risky: none", text)
         self.assertIn("Risky: <N> items", text)
         self.assertIn("`Reviewed commit: <full SHA>`", text)
+        self.assertIn("`Reviewed base: <base branch> <merge base SHA>`", text)
+        self.assertIn("`git merge-base FETCH_HEAD HEAD`", text)
         self.assertIn('gh pr comment "<pull request link>" --body-file "<workspace>/_review/<branch slug>.md"', text)
         self.assertNotIn("<number>", text)
         self.assertIn("The remote is `origin`; with no `origin`, the first remote in `git remote -v`.", text)
@@ -292,13 +294,13 @@ PLAN = os.path.join(KIT, "plan.json")
 URL = "https://github.com/example/app/pull/1"
 FAKE_GH = """#!/bin/sh
 if [ "$#" -ne 5 ] || [ "$1" != pr ] || [ "$2" != view ] || [ "$3" != "%s" ] \\
-   || [ "$4" != --json ] || [ "$5" != state,comments,headRefName,headRefOid ]; then
+   || [ "$4" != --json ] || [ "$5" != state,comments,headRefName,headRefOid,baseRefName ]; then
   echo "fake gh: unexpected arguments: $*" >&2
   exit 97
 fi
 cat <<'EOF'
-{"state": "OPEN", "comments": [{"body": "Matches spec: yes\\n\\nReviewed commit: @SHA@\\nRisky: @RISKY@", "viewerDidAuthor": true}],
- "headRefName": "%s", "headRefOid": "@SHA@"}
+{"state": "OPEN", "comments": [{"body": "Matches spec: yes\\n\\nReviewed commit: @SHA@\\nReviewed base: @BASE@\\nRisky: @RISKY@", "viewerDidAuthor": true}],
+ "headRefName": "%s", "headRefOid": "@SHA@", "baseRefName": "@TARGET@"}
 EOF
 """ % (URL, "feat/sample")
 BAD_REASONS = {
@@ -353,28 +355,29 @@ def copy_sample(name, ws):
     shutil.copytree(os.path.join(KIT, "samples", name), ws, dirs_exist_ok=True)
 
 
-def fake_gh_env(sha="0" * 40, risky="none"):
-    """A PATH with a gh whose pull request ships sha, its review ending in Risky: <risky>."""
+def fake_gh_env(sha="0" * 40, risky="none", base="main " + "0" * 40):
+    """A PATH with a gh whose pull request ships sha, reviewed against base, its review ending in Risky: <risky>."""
     folder = make_tmp()
     if os.name == "nt":
         py = os.path.join(folder, "fake_gh.py")
         with open(py, "w", encoding="utf-8") as handle:
             handle.write(
                 "import sys\n"
-                "want = ['pr', 'view', %r, '--json', 'state,comments,headRefName,headRefOid']\n"
+                "want = ['pr', 'view', %r, '--json', 'state,comments,headRefName,headRefOid,baseRefName']\n"
                 "if sys.argv[1:] != want:\n"
                 "    sys.stderr.write('fake gh: unexpected arguments: ' + ' '.join(sys.argv[1:]) + '\\n')\n"
                 "    sys.exit(97)\n"
                 "print(%r)\n" % (URL, json.dumps({
-                    "state": "OPEN", "headRefName": "feat/sample", "headRefOid": sha,
-                    "comments": [{"body": "Reviewed commit: %s\nRisky: %s" % (sha, risky), "viewerDidAuthor": True}]}))
+                    "state": "OPEN", "headRefName": "feat/sample", "headRefOid": sha, "baseRefName": base.split()[0],
+                    "comments": [{"body": "Reviewed commit: %s\nReviewed base: %s\nRisky: %s" % (sha, base, risky), "viewerDidAuthor": True}]}))
             )
         with open(os.path.join(folder, "gh.cmd"), "w", encoding="utf-8", newline="\r\n") as handle:
             handle.write('@echo off\n"%s" -I "%s" %%*\n' % (sys.executable, py))
         return {"PATH": folder + os.pathsep + os.environ.get("PATH", "")}
     path = os.path.join(folder, "gh")
     with open(path, "w", encoding="utf-8") as handle:
-        handle.write(FAKE_GH.replace("@SHA@", sha).replace("@RISKY@", risky))
+        handle.write(FAKE_GH.replace("@SHA@", sha).replace("@RISKY@", risky).replace("@BASE@", base)
+                     .replace("@TARGET@", base.split()[0]))
     os.chmod(path, 0o755)
     return {"PATH": folder + os.pathsep + os.environ.get("PATH", "")}
 
@@ -412,6 +415,14 @@ class SoftwareKitTest(TmpCase):
     def ok(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def remote(self, root):
+        """Give root an origin whose name is on GitHub; what git reaches is the bare repository returned."""
+        bare = os.path.join(make_tmp(), "bare.git")
+        git(["init", "-q", "--bare", "-b", "main", bare], root)
+        git(["remote", "add", "origin", "https://github.com/example/app"], root)
+        git(["config", "url.%s.insteadOf" % bare, "https://github.com/example/app"], root)
+        return bare
+
     def good_run(self, layout, stages=STAGES):
         """The good sample checked stage by stage, the session root on the branch the fake gh names."""
         ws, root = self.built(layout)
@@ -423,9 +434,10 @@ class SoftwareKitTest(TmpCase):
             git(["commit", "-q", "--allow-empty", "-m", "start"], root)
         else:
             git(["switch", "-q", "-c", "feat/sample"], root)
-        git(["remote", "add", "origin", "https://github.com/example/app.git"], root)
+        self.remote(root)
+        git(["push", "-q", "origin", "HEAD:refs/heads/main"], root)
         copy_sample("good", ws)
-        env = fake_gh_env(head(root))
+        env = fake_gh_env(head(root), base="main " + head(root))
         for stage in stages:
             self.ok(run_ws(["check", stage, "sample"], cwd=ws, env=env))
         return ws, root
@@ -600,10 +612,11 @@ class SoftwareKitTest(TmpCase):
                 self.assertEqual(runs.verdict(ws, "03_build", "demo"), "pass")
 
     def follow(self, title, remote=True, base="main", merge="agent-after-green", reviewed=None, risky="none",
-               later="none"):
+               later="none", rewind=False):
         """Do what the ship contract's list title and its last list say as an agent: command by command in the
         order they stand there, up to the first ws check that refuses. The review names reviewed (the commit
-        that ships when None) and ends in risky; after the first pass the pull request's review says later.
+        that ships when None) and ends in risky; after the first pass the pull request's review says later,
+        and with rewind the base branch goes back one commit.
         Returns (session root, where it lands, the commit, base before, whether every step was done)."""
         ws, root = self.built("nested")
         path = os.path.join(ws, "_meta", "workspace.json")
@@ -615,11 +628,7 @@ class SoftwareKitTest(TmpCase):
         git(["commit", "-q", "-m", "workspace"], root)
         land = root
         if remote:
-            land = os.path.join(make_tmp(), "bare.git")
-            git(["init", "-q", "--bare", "-b", "main", land], root)
-            # the remote's name is on GitHub, what git reaches is the bare repository
-            git(["remote", "add", "origin", "https://github.com/example/app"], root)
-            git(["config", "url.%s.insteadOf" % land, "https://github.com/example/app"], root)
+            land = self.remote(root)
             git(["push", "-q", "origin", *sorted({"main:main", "main:" + base})], root)
         before = self.at(land, base)
         git(["switch", "-q", "-c", "feat/sample"], root)
@@ -631,10 +640,11 @@ class SoftwareKitTest(TmpCase):
         git(["add", "."], root)
         git(["commit", "-q", "-m", "change"], root)
         sha = head(root)
-        agent = dict(fake_gh_env(sha, risky), CLAUDECODE="1")
+        onto = "%s %s" % (base, before)
+        agent = dict(fake_gh_env(sha, risky, onto), CLAUDECODE="1")
         ship = "Pull request: %s\n" % URL
         if title == "Without a pull request:":
-            ship = "Commit: %s\n\nReviewed commit: %s\nRisky: %s\n" % (sha, reviewed or sha, risky)
+            ship = "Commit: %s\n\nReviewed commit: %s\nReviewed base: %s\nRisky: %s\n" % (sha, reviewed or sha, onto, risky)
         lines = [line for name in (title, "After it landed:")
                  for line in contract("05_ship").split("\n" + name + "\n")[1].split("\n\n")[0].splitlines()]
         for line in lines:
@@ -651,7 +661,10 @@ class SoftwareKitTest(TmpCase):
                 if words[0] == "ws":
                     if run_ws(words[1:], cwd=ws, env=agent).returncode != 0:
                         return root, land, sha, before, False
-                    agent.update(fake_gh_env(sha, later))
+                    agent.update(fake_gh_env(sha, later, onto))
+                    if rewind:
+                        rewind, before = False, self.at(land, base + "~1")
+                        git(["update-ref", "refs/heads/" + base, before], land)
                 elif words[:3] == ["gh", "pr", "merge"]:
                     self.assertEqual(words[words.index("--match-head-commit") + 1], sha)
                     other = os.path.join(make_tmp(), "forge")
@@ -697,12 +710,15 @@ class SoftwareKitTest(TmpCase):
         for title, more in ((plain, {"reviewed": "1" * 40}), (plain, {"risky": "2 items"}), (plain, {"merge": "owner"}),
                             (plain, {"reviewed": "1" * 40, "remote": False}), (plain, {"risky": "1 item", "remote": False}),
                             (plain, {"merge": "owner", "remote": False}),
-                            (gh, {"risky": "2 items"}), (gh, {"later": "1 item"}), (gh, {"merge": "owner"})):
+                            (gh, {"risky": "2 items"}), (gh, {"later": "1 item"}), (gh, {"merge": "owner"}),
+                            (gh, {"rewind": True}), (plain, {"rewind": True}), (plain, {"rewind": True, "remote": False})):
             with self.subTest(title=title, more=more):
                 root, land, _, before, done = self.follow(title, **more)
                 self.assertFalse(done)
-                self.assertEqual((self.at(root, "main"), self.at(land, "main")), (before, before))
-                passed = "merge" in more or "later" in more
+                self.assertEqual(self.at(land, "main"), before)
+                if "rewind" not in more:
+                    self.assertEqual(self.at(root, "main"), before)
+                passed = "merge" in more or "later" in more or "rewind" in more
                 self.assertEqual(runs.verdict(os.path.join(root, "werk"), "05_ship", "sample"), "pass" if passed else "fail")
 
     def test_passed_ship_stage_is_read_again_and_never_rewritten(self):
@@ -711,7 +727,8 @@ class SoftwareKitTest(TmpCase):
         with open(path, encoding="utf-8") as handle:
             before = handle.read()
         for risky, code, why in (("none", 0, ""), ("1 item", 2, "Nothing may land now. Why: the review of commit")):
-            result = run_ws_as_owner(["check", "05_ship", "sample"], cwd=ws, env=fake_gh_env(head(root), risky))
+            result = run_ws_as_owner(["check", "05_ship", "sample"], cwd=ws, 
+                                     env=fake_gh_env(head(root), risky, "main " + head(root)))
             self.assertEqual(result.returncode, code, result.stderr)
             self.assertIn(why, result.stderr)
         with open(path, encoding="utf-8") as handle:

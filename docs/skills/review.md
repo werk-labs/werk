@@ -31,7 +31,7 @@ The artifact and its stage come from the kit:
 - video: stage `03_storyboard`, the contact sheet, sheet.html in the 03_storyboard run folder
 - blank: no stage is named, so Claude names the output file of the stage you pick
 
-In the software kit a reviewer agent writes the one review comment for a pull request. It reads the saved diff, the spec and the plan, and it cannot edit files. The kit's `05_ship` contract says how the comment reaches the pull request. The `05_ship` check can pass by itself. That happens when `gh` finds a pull request for this branch, open or merged, with a review comment that names the exact commit and ends with `Risky: none`. The script then records the pass and the run locks. When `gh` cannot read it, the verdict is yours.
+In the software kit a reviewer agent writes the one review comment for a pull request. It reads the saved diff, the spec and the plan, and it cannot edit files. The kit's `05_ship` contract says how the comment reaches the pull request. The `05_ship` check can pass by itself. That happens when `gh` finds a pull request for this branch, still open, with a review comment that names the exact commit and base and ends with `Risky: none`. The script then records the pass and the run locks. When `gh` cannot read it, the verdict is yours.
 
 ## What it writes
 
