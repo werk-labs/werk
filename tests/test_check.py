@@ -757,6 +757,11 @@ class OwnerTest(TmpCase):
         self.assertEqual(code, 2)
         self.assertIn("Fix: remove _meta/verdicts/alpha.json and record each verdict it held again", err)
         os.remove(os.path.join(folder, "alpha.json"))
+        put(os.path.join(folder, "beta.json"), "{broken")
+        self.assertEqual(self.call("pass", stage="01_spec")[0], 0)  # another run's broken file is not in the way
+        self.assertEqual(read(os.path.join(folder, "beta.json")), "{broken")
+        put(os.path.join(folder, "beta.json"), beta)
+        os.remove(os.path.join(folder, "alpha.json"))
         for stage in ("01_spec", "02_plan"):  # the first is repaired while the second is still bad
             code, err, _ = self.call("pass", stage=stage)
             self.assertEqual(code, 0, err)

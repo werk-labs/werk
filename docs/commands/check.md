@@ -113,6 +113,20 @@ This stage has passed. Why: a passed stage is locked. Next: <the ws check comman
 
 Reopen it with `ws check <stage> <run> --reopen "<the owner's words>"`, then fix the work.
 
+The software stage `05_ship` answers otherwise. On its pass, `ws check` reads the reviews again and writes nothing. It exits `0` when the commit may land now, else `2` with one of these:
+
+```text
+Nothing may land now. Why: <the script's reason>. Next: <the ws check command with --reopen and your words>
+```
+
+A review, the pull request or the branch changed after the pass. Reopen the stage, or decide yourself.
+
+```text
+Only the owner lands this. Why: "merge" in _meta/workspace.json is "owner". Next: the owner runs this in their own terminal, then lands it: <the ws check command>
+```
+
+An agent asked, and `merge` leaves the landing to you.
+
 ```text
 Nothing to reopen. Why: <stage> has no pass for this run. Next: ws check <stage> <run>
 ```

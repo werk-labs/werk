@@ -147,11 +147,11 @@ def _tamper_finding(ws, config, stage, run, mode):
     """A [stops work] message when a digest file is unusable or a verdict fails digest verification,
     or None. Owner --pass/--fail/--skip may repair the targeted stage and run, whatever else is bad."""
     tampered, unusable = runs.tampered_verdicts(ws, config)
+    if mode in ("pass", "fail", "skip") and (stage, run) in tampered:
+        return None
     for name, why in unusable:
         return ("[stops work] %s is not usable (%s). "
                 "Fix: remove %s and record each verdict it held again with ws check" % (name, why, name))
-    if mode in ("pass", "fail", "skip") and (stage, run) in tampered:
-        return None
     for bad_stage, bad_run in tampered:
         shown = "" if bad_run == runs.UNNAMED else " " + bad_run
         words = ["ws", "check", bad_stage] + ([] if bad_run == runs.UNNAMED else [bad_run])
@@ -254,7 +254,12 @@ def run(ws, stage_arg, run_arg, mode, words, today):
         return code
     digests, _ = runs.read_verdicts(ws, run)
     tampered = runs.verdict_tampered(ws, stage, run, digests, config)
-    if runs.verdict(ws, stage, run) == "pass" and not tampered:
+    passed = runs.verdict(ws, stage, run) == "pass" and not tampered
+    landing = passed and mode is None and (config.get("kit"), stage) == SHIP
+    if landing and config.get("merge") != "agent-after-green" and _actor(config, stage)[0] is None:
+        return _refuse("Only the owner lands this", '"merge" in _meta/workspace.json is "owner"',
+                       "the owner runs this in their own terminal, then lands it: %s" % _command(stage, run))
+    if passed and not landing:
         return _refuse("This stage has passed", "a passed stage is locked",
                        _command(stage, run, "--reopen", WORDS))
     folder = runs.run_folder(ws, stage, run)
@@ -273,6 +278,11 @@ def run(ws, stage_arg, run_arg, mode, words, today):
             return _refuse("No check script for %s" % stage, "a person decides this stage",
                            _command(stage, run, "--pass", WORDS))
         line1, line2, person = _from_scripts(ws, scripts, folder, day)
+        if landing:  # the verdict stays as it is: this only says whether it still holds right now
+            if person is None and line1 == "pass":
+                return 0
+            return _refuse("Nothing may land now", person if line1 == "pass" else line1[len(runs.FAIL_PREFIX):],
+                           _command(stage, run, "--reopen", WORDS))
         if person is not None and line1 == "pass":
             return _refuse("%s needs a person" % stage, person, _command(stage, run, "--pass", WORDS))
     else:

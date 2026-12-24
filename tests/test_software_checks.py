@@ -376,7 +376,7 @@ class ShipCheckTest(TmpCase):
         return self.gh_answers({"state": state, "comments": [{"body": body, "viewerDidAuthor": ours} for body in bodies],
                                 "headRefName": head, "headRefOid": sha})
 
-    def check(self, path, ship="Pull request: %s\n" % URL, layout="root", detached=False, then=()):
+    def check(self, path, ship="Pull request: %s\n" % URL, layout="root", detached=False, then=(), origin=URL[:-8]):
         """Run the check in a workspace whose repository has one commit on BRANCH, after the git commands of then."""
         ws = workspace(layout)
         root = ws if layout == "root" else os.path.dirname(ws)
@@ -384,7 +384,7 @@ class ShipCheckTest(TmpCase):
                      ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty",
                       "-m", "start"]) + ((["checkout", "-q", "--detach"],) if detached else ()):
             subprocess.run(["git"] + args, cwd=root, check=True, capture_output=True)
-        for args in then:
+        for args in ([["remote", "add", "origin", origin]] if origin else []) + list(then):
             subprocess.run(["git"] + args, cwd=root, check=True, capture_output=True)
         self.sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True,
                                   text=True).stdout.strip()
@@ -480,43 +480,80 @@ class ShipCheckTest(TmpCase):
         self.assertEqual(self.check(self.gh_prints("OPEN", [REVIEW], sha="1" * 40))[::2],
                          (1, "the pull request ships commit 1111111, which is not the commit here"))
 
-    def test_every_other_host_is_a_person_check(self):
+    def test_every_other_or_second_place_is_a_person_check(self):
         commit = "Commit: %s\n\n%s" % (SHA, REVIEW)
         for link in ("https://gitlab.com/acme/shop/-/merge_requests/12", "https://github.example.com/a/b/pull/1",
                      "https://github.com.example.com/a/b/pull/1", "http://review.example.com/c/shop/+/42"):
             for ship in ("Merge request: %s\n" % link, "**Review:** [CL 42](%s)\n%s" % (link, commit),
-                         "Review: [CL 42][cl]\n\n[cl]: %s\n\n%s" % (link, commit)):
+                         "Review: [CL 42][cl]\n\n[cl]: %s\n\n%s" % (link, commit),
+                         "Merge request: %s\nRelated: %s\n" % (link, URL)):
                 with self.subTest(ship=ship):
-                    self.assertEqual(self.check(self.gh_prints("OPEN", [REVIEW]), ship, then=MAIN),
-                                     (4, "ship.md: " + link,
-                                      "only GitHub pull requests are read: open %s and decide" % link))
+                    code, fact, line = self.check(self.gh_prints("OPEN", [REVIEW]), ship)
+                    self.assertEqual((code, fact), (4, "ship.md: " + link))
+                    self.assertIn("open %s and decide" % link, line)
+        for ship in ("%s\n%s3\n" % (URL, URL), "%s\n%s" % (URL, commit)):
+            with self.subTest(ship=ship):
+                self.assertEqual(self.check(self.gh_prints("OPEN", [REVIEW]), ship)[0], 4)
+
+    def test_pull_request_must_be_in_the_remote(self):
+        for origin in ("git@github.com:acme/shop.git", "ssh://git@github.com/Acme/Shop", "https://t@github.com/acme/shop/",
+                       "ssh://git@ssh.github.com:443/acme/shop.git"):
+            with self.subTest(origin=origin):
+                self.assertEqual(self.check(self.gh_prints("OPEN", [REVIEW]), origin=origin)[0], 0)
+        for origin in ("https://github.com/fork/shop.git", "https://gitlab.com/acme/shop.git",
+                       "https://example.com/github.com/acme/shop", None):
+            with self.subTest(origin=origin):
+                code, _, line = self.check(self.gh_prints("OPEN", [REVIEW]), origin=origin)
+                self.assertEqual((code, line), (4, "the pull request is not in this repository's remote: "
+                                                   "open %s and decide" % URL))
 
     def test_plain_commit(self):
         ship = "# Ship\n\nCommit: %s\n\n%s" % (SHA, REVIEW)
-        commit = ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "more"]
-        remote = [["remote", "add", "origin", "gone"], ["update-ref", "refs/remotes/origin/main", "HEAD"]]
-        head = [["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]]
+        path = os.environ.get("PATH", "")
+        more = ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "more"]
+        aside = [["checkout", "-q", "--orphan", "main"], more, ["checkout", "-q", BRANCH]]
+        on, lands = "commit %.7s is on the default branch and reviewed", "commit %.7s is reviewed and lands without a merge"
+        moved = "the default branch has moved: bring it in and review the new commit"
+        none = "no review of ours ends with Reviewed commit: %s and Risky: none"
+        risky = ("the review of commit %.7s reports risky items: fix them and review the new commit, "
+                 "or the owner decides")
         for name, text, then, want in (
-                ("landed", ship, MAIN, (0, "commit %.7s is on the default branch and reviewed")),
-                ("landed on the remote", ship, remote + head, (0, "commit %.7s is on the default branch and reviewed")),
-                ("not landed", ship, MAIN + [commit], (1, "commit %.7s is not on the default branch")),
-                ("not pushed", ship, MAIN + remote + head + [commit, ["branch", "-f", "main"]],
-                 (1, "commit %.7s is not on the default branch")),
-                ("no default branch", ship, [], (4, "git cannot name the default branch: look for commit %.7s "
-                                                    "on it and decide")),
-                ("unknown remote default", ship, MAIN + remote,
-                 (4, "git cannot name the default branch: look for commit %.7s on it and decide")),
+                ("landed", ship, MAIN, (0, on)),
+                ("lands", ship, MAIN + [more], (0, lands)),
+                ("moved", ship, aside, (1, moved)),
+                ("no default branch", ship, [], (4, "git cannot read the default branch: look where commit %.7s "
+                                                    "lands and decide")),
                 ("another commit", ship.replace("Commit: " + SHA, "Commit: " + "1" * 40, 1), MAIN,
                  (1, "commit 1111111 is not the commit here")),
                 ("two commits", "Commit: %s\n%s" % ("1" * 40, ship), MAIN, (1, "ship.md names more than one commit")),
-                ("no review", "Commit: %s\n" % SHA, MAIN,
-                 (1, "no review of ours ends with Reviewed commit: %s and Risky: none")),
-                ("risky", ship.replace("none", "1 item"), MAIN,
-                 (1, "the review of commit %.7s reports risky items: fix them and review the new commit, "
-                     "or the owner decides"))):
+                ("no review", "Commit: %s\n" % SHA, MAIN, (1, none)),
+                ("review of an older commit", ship.replace("Reviewed commit: " + SHA, "Reviewed commit: " + "1" * 40),
+                 MAIN, (1, none)),
+                ("risky", ship.replace("none", "1 item"), MAIN, (1, risky))):
             with self.subTest(name=name):
-                code, _, line = self.check(os.environ.get("PATH", ""), text, then=then)
+                code, _, line = self.check(path, text, then=then, origin=None)
                 self.assertEqual((code, line), (want[0], want[1] % self.sha if "%" in want[1] else want[1]))
+
+    def test_plain_commit_reads_the_default_branch_from_the_remote(self):
+        ship = "Commit: %s\n\n%s" % (SHA, REVIEW)
+        path = os.environ.get("PATH", "")
+        stale = [["update-ref", "refs/remotes/origin/main", "HEAD"],
+                 ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]]
+        code, _, line = self.check(path, ship, then=stale, origin=os.path.join(make_tmp(), "gone"))
+        self.assertEqual((code, line), (4, "git cannot read the default branch: look where commit %s lands and decide"
+                                        % self.sha[:7]))
+        bare = os.path.join(make_tmp(), "bare.git")
+        subprocess.run(["git", "init", "-q", "--bare", bare], check=True, capture_output=True)
+        subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/trunk"], cwd=bare, check=True, capture_output=True)
+        tree = subprocess.run(["git", "hash-object", "-w", "-t", "tree", "--stdin"], cwd=bare, input=b"", check=True,
+                              capture_output=True).stdout.decode().strip()
+        other = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit-tree", tree,
+                                "-m", "rewritten"], cwd=bare, check=True, capture_output=True).stdout.decode().strip()
+        subprocess.run(["git", "update-ref", "refs/heads/trunk", other], cwd=bare, check=True, capture_output=True)
+        self.assertEqual(self.check(path, ship, then=stale, origin=bare)[::2],
+                         (1, "the default branch has moved: bring it in and review the new commit"))
+        self.assertEqual(self.check(path, ship, then=[["push", "-q", "-f", "origin", "HEAD:trunk"]], origin=bare)[::2],
+                         (0, "commit %s is on the default branch and reviewed" % self.sha[:7]))
 
     def test_ship_closed_fails(self):
         self.assertEqual(self.check(self.gh_prints("CLOSED", [REVIEW])),
